@@ -35,7 +35,7 @@ describe('Str.tostring Format Patterns', () => {
             return { r1, r2, r3 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('123');
@@ -54,11 +54,11 @@ describe('Str.tostring Format Patterns', () => {
             return { r1, r2, r3 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('123.5');
-        expect(last(result.r2)).toBe('5.0');
+        expect(last(result.r2)).toBe('5'); // `#` is an optional digit (TradingView prints "5")
         expect(last(result.r3)).toBe('-0.1');
     });
 
@@ -73,11 +73,11 @@ describe('Str.tostring Format Patterns', () => {
             return { r1, r2, r3 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('123.46');
-        expect(last(result.r2)).toBe('42195.10');
+        expect(last(result.r2)).toBe('42195.1'); // `#` is an optional digit (TradingView prints "42195.1")
         expect(last(result.r3)).toBe('0.01');  // 0.005 rounds to 0.01
     });
 
@@ -90,13 +90,15 @@ describe('Str.tostring Format Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('3.1416');
     });
 
-    it('should format with "integer" named format', async () => {
+    // "integer" is not a format constant: TradingView treats it as a pattern without digits,
+    // i.e. a literal prefix to the rounded integer (str.tostring(2.5, "integer") is "integer3").
+    it('should treat "integer" as a literal prefix to the rounded integer', async () => {
         const pineTS = new PineTS(Provider.Mock, 'BTCUSDC', 'D', null, sDate, eDate);
 
         const sourceCode = (context: any) => {
@@ -106,13 +108,14 @@ describe('Str.tostring Format Patterns', () => {
             return { r1, r2 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
-        expect(last(result.r1)).toBe('124');
-        expect(last(result.r2)).toBe('0');
+        expect(last(result.r1)).toBe('integer124');
+        expect(last(result.r2)).toBe('-integer0');
     });
 
+    // format.percent appends "%" to the value with 2 decimals; it does not multiply by 100.
     it('should format with "percent" named format', async () => {
         const pineTS = new PineTS(Provider.Mock, 'BTCUSDC', 'D', null, sDate, eDate);
 
@@ -123,14 +126,14 @@ describe('Str.tostring Format Patterns', () => {
             return { r1, r2 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
-        expect(last(result.r1)).toBe('45.67%');
-        expect(last(result.r2)).toBe('100.00%');
+        expect(last(result.r1)).toBe('0.46%');
+        expect(last(result.r2)).toBe('1.00%');
     });
 
-    it('should format with "volume" named format (integer)', async () => {
+    it('should format with "volume" named format (K / M / B / T units)', async () => {
         const pineTS = new PineTS(Provider.Mock, 'BTCUSDC', 'D', null, sDate, eDate);
 
         const sourceCode = (context: any) => {
@@ -139,10 +142,10 @@ describe('Str.tostring Format Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
-        expect(last(result.r1)).toBe('1234568');
+        expect(last(result.r1)).toBe('1.235M');
     });
 
     it('should return String(value) for NaN', async () => {
@@ -154,7 +157,7 @@ describe('Str.tostring Format Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('NaN');
@@ -170,7 +173,7 @@ describe('Str.tostring Format Patterns', () => {
             return { r1, r2 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('42.5');
@@ -191,7 +194,7 @@ describe('Str.format Extended Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('123.46');
@@ -206,10 +209,11 @@ describe('Str.format Extended Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
-        expect(last(result.r1)).toBe('Price: 42195.12, Volume: 1000');
+        // A plain {N} number is grouped like TradingView's "#,##0.###" ("1,000")
+        expect(last(result.r1)).toBe('Price: 42195.12, Volume: 1,000');
     });
 
     it('should handle {0,number,#} integer pattern', async () => {
@@ -221,7 +225,7 @@ describe('Str.format Extended Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('Count: 100');
@@ -236,7 +240,7 @@ describe('Str.format Extended Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('3.1 / 2.718');
@@ -251,7 +255,7 @@ describe('Str.format Extended Patterns', () => {
             return { r1 };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const last = (arr: any[]) => arr[arr.length - 1];
 
         expect(last(result.r1)).toBe('not_a_number');

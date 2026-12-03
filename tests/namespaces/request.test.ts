@@ -20,7 +20,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const { result, plots } = context;
 
         const plotdata = plots['_plotchar']?.data;
@@ -63,7 +63,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['_plotchar']?.data;
         const sDate = new Date('2025-10-01').getTime();
@@ -80,12 +80,12 @@ describe('Request ', () => {
 [2025-10-02T00:00:00.000-00:00]: 114312.2842857143
 [2025-10-03T00:00:00.000-00:00]: 114312.2842857143
 [2025-10-04T00:00:00.000-00:00]: 114312.2842857143
-[2025-10-05T00:00:00.000-00:00]: 115394.2778571428
-[2025-10-06T00:00:00.000-00:00]: 115394.2778571428
-[2025-10-07T00:00:00.000-00:00]: 115394.2778571428
-[2025-10-08T00:00:00.000-00:00]: 115394.2778571428
-[2025-10-09T00:00:00.000-00:00]: 115394.2778571428
-[2025-10-10T00:00:00.000-00:00]: 115394.2778571428`;
+[2025-10-05T00:00:00.000-00:00]: 115394.2778571429
+[2025-10-06T00:00:00.000-00:00]: 115394.2778571429
+[2025-10-07T00:00:00.000-00:00]: 115394.2778571429
+[2025-10-08T00:00:00.000-00:00]: 115394.2778571429
+[2025-10-09T00:00:00.000-00:00]: 115394.2778571429
+[2025-10-10T00:00:00.000-00:00]: 115394.2778571429`;
 
         console.log('Expected plot:', expected_plot);
         console.log('Actual plot:', plotdata_str);
@@ -106,7 +106,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -148,7 +148,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -189,7 +189,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -231,7 +231,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -278,7 +278,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -289,20 +289,21 @@ describe('Request ', () => {
         });
         const plotdata_str = plotdata.map((e) => `[${e.time}]: ${e.value}`).join('\n');
 
-        const expected_plot = `[2025-08-04T00:00:00.000-00:00]: 119327.1
-[2025-08-11T00:00:00.000-00:00]: 117490
-[2025-08-18T00:00:00.000-00:00]: 113491.2
-[2025-08-25T00:00:00.000-00:00]: 108270.38
-[2025-09-01T00:00:00.000-00:00]: 111144.4
-[2025-09-08T00:00:00.000-00:00]: 115343
-[2025-09-15T00:00:00.000-00:00]: 115314.26
-[2025-09-22T00:00:00.000-00:00]: 112224.95
-[2025-09-29T00:00:00.000-00:00]: 123529.91
-[2025-10-06T00:00:00.000-00:00]: 115073.27
-[2025-10-13T00:00:00.000-00:00]: 108689.01
-[2025-10-20T00:00:00.000-00:00]: 114574.42
-[2025-10-27T00:00:00.000-00:00]: 110550.87
-[2025-11-03T00:00:00.000-00:00]: 104710.22
+        // lookahead=true: close of each week's FIRST 4h bar (see request-ltf-lookahead.test.ts)
+        const expected_plot = `[2025-08-04T00:00:00.000-00:00]: 114598.51
+[2025-08-11T00:00:00.000-00:00]: 121731.99
+[2025-08-18T00:00:00.000-00:00]: 115406.13
+[2025-08-25T00:00:00.000-00:00]: 112902
+[2025-09-01T00:00:00.000-00:00]: 107676.24
+[2025-09-08T00:00:00.000-00:00]: 111055.99
+[2025-09-15T00:00:00.000-00:00]: 115494.24
+[2025-09-22T00:00:00.000-00:00]: 114740.51
+[2025-09-29T00:00:00.000-00:00]: 111934.31
+[2025-10-06T00:00:00.000-00:00]: 123916.17
+[2025-10-13T00:00:00.000-00:00]: 114933.61
+[2025-10-20T00:00:00.000-00:00]: 110171.78
+[2025-10-27T00:00:00.000-00:00]: 114993.89
+[2025-11-03T00:00:00.000-00:00]: 107952
 [2025-11-10T00:00:00.000-00:00]: 106036.45`;
 
         console.log('Expected plot:', expected_plot);
@@ -325,7 +326,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['_plotchar']?.data;
         const sDate = new Date('2025-08-01').getTime();
@@ -339,21 +340,21 @@ describe('Request ', () => {
         });
         const plotdata_str = plotdata.map((e) => `[${e.time}]: ${e.value}`).join('\n');
 
-        const expected_plot = `[2025-08-04T00:00:00.000-00:00]: 117503.9371428573
-[2025-08-11T00:00:00.000-00:00]: 117700.247857143
-[2025-08-18T00:00:00.000-00:00]: 115035.0685714287
-[2025-08-25T00:00:00.000-00:00]: 108663.1900000001
-[2025-09-01T00:00:00.000-00:00]: 110879.487857143
-[2025-09-08T00:00:00.000-00:00]: 115883.867857143
-[2025-09-15T00:00:00.000-00:00]: 115704.3492857144
-[2025-09-22T00:00:00.000-00:00]: 109812.3207142859
-[2025-09-29T00:00:00.000-00:00]: 122824.1707142858
-[2025-10-06T00:00:00.000-00:00]: 112576.9100000002
-[2025-10-13T00:00:00.000-00:00]: 107396.0142857144
-[2025-10-20T00:00:00.000-00:00]: 112058.2221428573
-[2025-10-27T00:00:00.000-00:00]: 110233.457857143
-[2025-11-03T00:00:00.000-00:00]: 102743.162857143
-[2025-11-10T00:00:00.000-00:00]: 95456.6457142859`;
+        const expected_plot = `[2025-08-04T00:00:00.000-00:00]: 117503.9371428572
+[2025-08-11T00:00:00.000-00:00]: 117700.2478571429
+[2025-08-18T00:00:00.000-00:00]: 115035.0685714286
+[2025-08-25T00:00:00.000-00:00]: 108663.19
+[2025-09-01T00:00:00.000-00:00]: 110879.4878571429
+[2025-09-08T00:00:00.000-00:00]: 115883.8678571429
+[2025-09-15T00:00:00.000-00:00]: 115704.3492857143
+[2025-09-22T00:00:00.000-00:00]: 109812.3207142857
+[2025-09-29T00:00:00.000-00:00]: 122824.1707142857
+[2025-10-06T00:00:00.000-00:00]: 112576.91
+[2025-10-13T00:00:00.000-00:00]: 107396.0142857143
+[2025-10-20T00:00:00.000-00:00]: 112058.2221428572
+[2025-10-27T00:00:00.000-00:00]: 110233.4578571429
+[2025-11-03T00:00:00.000-00:00]: 102743.1628571429
+[2025-11-10T00:00:00.000-00:00]: 95456.6457142857`;
 
         console.log('Expected plot:', expected_plot);
         console.log('Actual plot:', plotdata_str);
@@ -381,7 +382,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['_plotchar']?.data;
         const sDate = new Date('2025-08-01').getTime();
@@ -435,7 +436,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['_plotchar']?.data;
         const sDate = new Date('2025-08-01').getTime();
@@ -485,7 +486,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -532,7 +533,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const plotdata = plots['_plotchar']?.data;
 
@@ -579,7 +580,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['_plot']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -593,7 +594,7 @@ describe('Request ', () => {
             }
 
             const str_time = new Date(time).toISOString().slice(0, -1) + '-00:00';
-            const res = `[${_plotdata[i].value.join(', ')}]`;
+            const res = `[${_plotdata[i].value.array.join(', ')}]`;
             plotdata_str += `[${str_time}]: ${res}\n`;
         }
 
@@ -625,7 +626,7 @@ describe('Request ', () => {
             return {
                 res,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['_plot']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -639,7 +640,7 @@ describe('Request ', () => {
             }
 
             const str_time = new Date(time).toISOString().slice(0, -1) + '-00:00';
-            const res = `[${_plotdata[i].value.join(', ')}]`;
+            const res = `[${_plotdata[i].value.array.join(', ')}]`;
             plotdata_str += `[${str_time}]: ${res}\n`;
         }
 
@@ -695,7 +696,7 @@ describe('Request (Binance - transpiled Pine Script)', () => {
 indicator("Test")
 _daily_close = request.security(syminfo.tickerid, "D", close)
 plot(_daily_close, "_dc")
-`);
+`, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const data = extractPlot(plots, '_dc', sDate, eDate);
 
@@ -725,7 +726,7 @@ plot(_daily_close, "_dc")
 indicator("Test")
 _monthly_close = request.security(syminfo.tickerid, "M", close)
 plot(_monthly_close, "_mc")
-`);
+`, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const data = extractPlot(plots, '_mc', sDate, eDate);
 
@@ -766,7 +767,7 @@ plot(sec_open, "_so")
 plot(sec_close, "_sc")
 plot(open, "_o")
 plot(close, "_c")
-`);
+`, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const secOpen = extractPlot(plots, '_so', sDate, eDate);
         const secClose = extractPlot(plots, '_sc', sDate, eDate);
@@ -805,7 +806,7 @@ plot(sec_vol, "_sv")
 plot(high, "_h")
 plot(low, "_l")
 plot(volume, "_v")
-`);
+`, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const secHigh = extractPlot(plots, '_sh', sDate, eDate);
         const secLow = extractPlot(plots, '_sl', sDate, eDate);
@@ -849,7 +850,7 @@ int maLenInput = input.int(20, "MA Length", minval = 5)
 [ltfV, ltfVma] = request.security_lower_tf(syminfo.tickerid, "60", [volume, ta.sma(volume, maLenInput)])
 plot(not na(ltfV) ? ltfV.size() : 0,   "_n")
 plot(not na(ltfVma) ? ltfVma.size() : 0, "_m")
-`);
+`, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const sizes = plots['_n']?.data || [];
         const matchedSizes = plots['_m']?.data || [];
@@ -884,7 +885,7 @@ float chart_close_self  = request.security(syminfo.tickerid, timeframe.period, c
 plot(close,            "_btc")
 plot(eth_close_chartTF, "_eth")
 plot(chart_close_self,  "_self")
-`);
+`, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const btc  = extractPlot(plots, '_btc',  sDate, eDate);
         const eth  = extractPlot(plots, '_eth',  sDate, eDate);
@@ -940,7 +941,7 @@ plot(v, "v")
             new Date('2025-10-01').getTime(),
             new Date('2025-10-05').getTime(),
         );
-        const { plots } = await pineTS.run(code);
+        const { plots } = await pineTS.run(code, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const data = plots['v'].data;
         expect(data.length).toBeGreaterThan(0);
         // Same-TF with `close` expression — every bar's value must equal close on that bar.
@@ -976,8 +977,8 @@ plot(v, "v")
                 new Date('2025-10-15').getTime(),
             );
 
-        const { plots: posPlots } = await mk().run(positionalCode);
-        const { plots: namPlots } = await mk().run(namedCode);
+        const { plots: posPlots } = await mk().run(positionalCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
+        const { plots: namPlots } = await mk().run(namedCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const pos = posPlots['v'].data;
         const nam = namPlots['v'].data;
@@ -1006,7 +1007,7 @@ plot(v, "v")
             new Date('2025-09-01').getTime(),
             new Date('2025-10-15').getTime(),
         );
-        const { plots } = await pineTS.run(code);
+        const { plots } = await pineTS.run(code, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         expect(plots['v'].data.length).toBeGreaterThan(0);
     });
 
@@ -1035,7 +1036,7 @@ plot(v, "v")
             new Date('2025-09-01').getTime(),
             new Date('2025-10-15').getTime(),
         );
-        const { plots } = await pineTS.run(code);
+        const { plots } = await pineTS.run(code, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const data = plots['v'].data;
         expect(data.length).toBeGreaterThan(0);
         // The chart's last bar must read 42 (the gated value at the secondary's
@@ -1064,7 +1065,7 @@ plot(c, "c")
             new Date('2025-10-01').getTime(),
             new Date('2025-10-05').getTime(),
         );
-        const { plots } = await pineTS.run(code);
+        const { plots } = await pineTS.run(code, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         expect(plots['o'].data.length).toBeGreaterThan(0);
         expect(plots['c'].data.length).toBeGreaterThan(0);
         // Both should be valid numbers (same-TF shortcut returns open/close as-is)

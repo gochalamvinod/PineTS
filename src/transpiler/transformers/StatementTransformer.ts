@@ -4,22 +4,27 @@
 import * as walk from 'acorn-walk';
 import ScopeManager from '../analysis/ScopeManager';
 import { ASTFactory, CONTEXT_NAME } from '../utils/ASTFactory';
-import { NAMESPACES_LIKE, FACTORY_METHODS } from '../settings';
+import { NAMESPACES_LIKE, FACTORY_METHODS, VAR_INIT_MUTATING_METHODS } from '../settings';
 import {
     transformIdentifier,
     transformCallExpression,
+    isInlinedLazyCall,
     transformMemberExpression,
     transformArrayIndex,
     addArrayAccess,
     createScopedVariableReference,
     createScopedVariableAccess,
+    HISTORY_VALUE_OBJECT_TYPES,
+    isNamespaceVariable,
+    transformHistoryOffset,
 } from './ExpressionTransformer';
 
 /**
  * Creates the AST nodes for a loop guard:
  * 1. A counter declaration: `let __lgN = 0;` (to be hoisted before the loop)
- * 2. A guard check: `if (++__lgN > __maxLoops) throw new Error("Loop exceeded maximum iterations (__lgN)");`
- *    (to be prepended to the loop body)
+ * 2. A guard check: `if (++__lgN > __maxLoops) $.loopError("Loop exceeded maximum iterations (__lgN)");`
+ *    (to be prepended to the loop body). `$.loopError` throws a PineRuntimeError
+ *    so a host can tell a loop-limit kill from a general engine error.
  */
 export function createLoopGuardNodes(guardName: string): { counterDecl: any; guardCheck: any } {
     // let __lgN = 0;
@@ -51,10 +56,17 @@ export function createLoopGuardNodes(guardName: string): { counterDecl: any; gua
             right: { type: 'Identifier', name: '__maxLoops' },
         },
         consequent: {
-            type: 'ThrowStatement',
-            argument: {
-                type: 'NewExpression',
-                callee: { type: 'Identifier', name: 'Error' },
+            // `$.loopError(...)` throws a PineRuntimeError (never returns), so the
+            // loop-limit kill is distinguishable from a general engine error.
+            type: 'ExpressionStatement',
+            expression: {
+                type: 'CallExpression',
+                callee: {
+                    type: 'MemberExpression',
+                    object: { type: 'Identifier', name: '$' },
+                    property: { type: 'Identifier', name: 'loopError' },
+                    computed: false,
+                },
                 arguments: [{
                     type: 'Literal',
                     value: `Loop exceeded maximum iterations (${guardName})`,
@@ -65,6 +77,46 @@ export function createLoopGuardNodes(guardName: string): { counterDecl: any; gua
     };
 
     return { counterDecl, guardCheck };
+}
+
+/**
+ * Charge every emitted loop after statement lowering. In particular, native
+ * for/while expressions live inside initializer IIFEs, whose expression walker
+ * does not dispatch to the normal loop visitors. One final traversal avoids
+ * depending on each expression walker knowing every loop shape.
+ */
+export function instrumentLoopBudget(ast: any): void {
+    const loopTypes = ['ForStatement', 'WhileStatement', 'ForOfStatement', 'ForInStatement', 'DoWhileStatement'] as const;
+    const baseVisitor = { ...walk.base, LineComment: () => {} };
+    const isCharge = (statement: any): boolean =>
+        statement?.type === 'ExpressionStatement' &&
+        statement.expression?.type === 'CallExpression' &&
+        statement.expression.callee?.type === 'MemberExpression' &&
+        statement.expression.callee.object?.name === '$' &&
+        statement.expression.callee.property?.name === 'chargeLoopIteration';
+    const instrument = (node: any): void => {
+        if (!node.body) throw new Error(`Cannot instrument ${node.type} without a body`);
+        if (node.body.type !== 'BlockStatement') node.body = { type: 'BlockStatement', body: [node.body] };
+        if (!isCharge(node.body.body[0])) {
+            node.body.body.unshift({
+                type: 'ExpressionStatement',
+                expression: ASTFactory.createCallExpression(
+                    ASTFactory.createMemberExpression(ASTFactory.createIdentifier('$'), ASTFactory.createIdentifier('chargeLoopIteration'), false),
+                    []
+                ),
+            });
+        }
+    };
+
+    const visitors = Object.fromEntries(loopTypes.map((type) => [type, instrument]));
+    walk.simple(ast, visitors, baseVisitor);
+    // Fail compilation if a future AST shape or visitor change leaves a loop
+    // without the shared charge at its first executable statement.
+    walk.simple(ast, Object.fromEntries(loopTypes.map((type) => [type, (node: any) => {
+        if (node.body?.type !== 'BlockStatement' || !isCharge(node.body.body[0])) {
+            throw new Error(`Unbudgeted ${type} in transformed Pine program`);
+        }
+    }])), baseVisitor);
 }
 
 export function transformAssignmentExpression(node: any, scopeManager: ScopeManager): void {
@@ -124,6 +176,34 @@ export function transformAssignmentExpression(node: any, scopeManager: ScopeMana
             }
         }
     }
+
+    // A switch / multi-line `if` expression on the right of `:=` compiles to an IIFE. Its arms need the
+    // same transformation as in a declaration initializer; the walk below does not enter IIFE bodies, and
+    // the generic traversal that does leaves built-in series (`close`) and `a.b.c` chains untransformed.
+    // Loop expressions keep the generic traversal, which injects their loop guards.
+    const transformIIFEs = (n: any): void => {
+        if (!n) return;
+        if (n.type === 'CallExpression' && (n.callee?.type === 'ArrowFunctionExpression' || n.callee?.type === 'FunctionExpression')) {
+            const body = n.callee.body?.type === 'BlockStatement' ? n.callee.body.body : [];
+            const isLoopExpression = body.some((s: any) => /^(For|ForOf|ForIn|While|DoWhile)Statement$/.test(s.type));
+            if (!isLoopExpression) {
+                walkInitExpression(n, scopeManager);
+                n._iifeTransformed = true;
+            }
+            return;
+        }
+        if (n.type === 'BinaryExpression' || n.type === 'LogicalExpression') {
+            transformIIFEs(n.left);
+            transformIIFEs(n.right);
+        } else if (n.type === 'ConditionalExpression') {
+            transformIIFEs(n.test);
+            transformIIFEs(n.consequent);
+            transformIIFEs(n.alternate);
+        } else if (n.type === 'UnaryExpression') {
+            transformIIFEs(n.argument);
+        }
+    };
+    transformIIFEs(node.right);
 
     // Transform identifiers in the right side of the assignment
     walk.recursive(
@@ -193,6 +273,7 @@ export function transformAssignmentExpression(node: any, scopeManager: ScopeMana
                 }
             },
             CallExpression(node: any, state: any, c: any) {
+                if (node._iifeTransformed) return;
                 const isNamespaceCall =
                     node.callee &&
                     node.callee.type === 'MemberExpression' &&
@@ -203,7 +284,7 @@ export function transformAssignmentExpression(node: any, scopeManager: ScopeMana
                 // First transform the call expression itself
                 transformCallExpression(node, scopeManager);
 
-                if (node.type !== 'CallExpression') return;
+                if (node.type !== 'CallExpression' || isInlinedLazyCall(node)) return;
 
                 // Traverse the callee if it's a MemberExpression (to handle obj.method())
                 if (node.callee.type === 'MemberExpression') {
@@ -247,6 +328,249 @@ export function transformAssignmentExpression(node: any, scopeManager: ScopeMana
 
         Object.assign(node, setCall);
     }
+}
+
+/**
+ * Transform the identifiers, calls and IIFEs (switch / multi-line `if` expressions) of an initializer
+ * expression in place. Also used for the right side of `:=` when it holds an IIFE.
+ */
+export function walkInitExpression(expr: any, scopeManager: ScopeManager): void {
+    // Add parent references for proper function call detection
+    walk.recursive(
+        expr,
+        { parent: expr },
+        {
+            Identifier(node: any, state: any) {
+                node.parent = state.parent;
+                transformIdentifier(node, scopeManager);
+
+                const isBinaryOperation = node.parent && node.parent.type === 'BinaryExpression';
+                const isUnaryOperation = node.parent && node.parent.type === 'UnaryExpression';
+                const isConditional = node.parent && node.parent.type === 'ConditionalExpression';
+                const isGetCall =
+                    node.parent &&
+                    node.parent.type === 'CallExpression' &&
+                    node.parent.callee &&
+                    node.parent.callee.object &&
+                    node.parent.callee.object.name === CONTEXT_NAME &&
+                    node.parent.callee.property.name === 'get';
+
+                if (node.type === 'Identifier' && (isBinaryOperation || isUnaryOperation || isConditional) && !isGetCall) {
+                    addArrayAccess(node, scopeManager);
+                }
+            },
+            CallExpression(node: any, state: any, c: any) {
+                // Set parent for the function name
+                if (node.callee.type === 'Identifier') {
+                    node.callee.parent = node;
+                }
+                // Set parent for arguments
+                node.arguments.forEach((arg: any) => {
+                    if (arg.type === 'Identifier') {
+                        arg.parent = node;
+                    }
+                });
+
+                // If the callee is an IIFE (ArrowFunctionExpression or FunctionExpression), traverse it
+                if (node.callee.type === 'ArrowFunctionExpression' || node.callee.type === 'FunctionExpression') {
+                    c(node.callee, { parent: node });
+                }
+
+                transformCallExpression(node, scopeManager);
+
+                if (node.type !== 'CallExpression' || isInlinedLazyCall(node)) return;
+
+                // Traverse the callee if it's a MemberExpression (to handle obj.method())
+                if (node.callee.type === 'MemberExpression') {
+                    c(node.callee, { parent: node });
+                }
+
+                // Continue walking the arguments
+                node.arguments.forEach((arg) => c(arg, { parent: node }));
+            },
+            BinaryExpression(node: any, state: any, c: any) {
+                // Set parent references for operands
+                if (node.left.type === 'Identifier') {
+                    node.left.parent = node;
+                }
+                if (node.right.type === 'Identifier') {
+                    node.right.parent = node;
+                }
+                // Transform both operands
+                c(node.left, { parent: node });
+                c(node.right, { parent: node });
+            },
+            // LogicalExpression (`and`/`or`) and UnaryExpression
+            // (`not`/unary `-`) need explicit visitors here so the
+            // parent reference threaded into their children is the
+            // expression itself — not the surrounding decl.init.
+            // Without this, an Identifier inside `not a and not b`
+            // sees state.parent === LogicalExpression instead of
+            // UnaryExpression, the "unwrap as series-operand" path
+            // never fires, and the JS emits `!a && !b` (always
+            // false because `a`/`b` are Series objects).
+            LogicalExpression(node: any, state: any, c: any) {
+                if (node.left.type === 'Identifier') node.left.parent = node;
+                if (node.right.type === 'Identifier') node.right.parent = node;
+                c(node.left, { parent: node });
+                c(node.right, { parent: node });
+            },
+            UnaryExpression(node: any, state: any, c: any) {
+                if (node.argument.type === 'Identifier') node.argument.parent = node;
+                c(node.argument, { parent: node });
+            },
+            MemberExpression(node: any, state: any, c: any) {
+                // Set parent reference
+                if (node.object && node.object.type === 'Identifier') {
+                    node.object.parent = node;
+                }
+                if (node.property && node.property.type === 'Identifier') {
+                    node.property.parent = node;
+                }
+                // Transform array indices first
+                transformMemberExpression(node, '', scopeManager);
+                // Then continue with object transformation
+                if (node.type === 'CallExpression') {
+                    node.arguments.forEach((arg: any) => c(arg, { parent: node }));
+                } else if (node.object) {
+                    c(node.object, { parent: node });
+                }
+            },
+            AwaitExpression(node: any, state: any, c: any) {
+                // Mark the argument as being inside an await
+                if (node.argument) {
+                    node.argument._insideAwait = true;
+
+                    // Transform the argument
+                    c(node.argument, { parent: node });
+
+                    // After transformation, if the argument was hoisted and is now an identifier,
+                    // remove the await since it's already in the hoisted statement
+                    if (node.argument.type === 'Identifier' && node.argument._wasInsideAwait) {
+                        // Replace the AwaitExpression with just the identifier
+                        Object.assign(node, node.argument);
+                    }
+                }
+            },
+            ArrowFunctionExpression(node: any, state: any, c: any) {
+                // For IIFE arrow functions, manage hoisting like BlockStatement does
+                // This prevents hoisted statements from escaping to the outer scope
+                if (node.body) {
+                    if (node.body.type === 'BlockStatement') {
+                        // Process each statement with its own hoisting scope
+                        const newBody: any[] = [];
+                        node.body.body.forEach((stmt: any) => {
+                            scopeManager.enterHoistingScope();
+                            c(stmt, { parent: node.body, insideIIFE: true });
+                            const hoistedStmts = scopeManager.exitHoistingScope();
+                            newBody.push(...hoistedStmts);
+                            newBody.push(stmt);
+                        });
+                        node.body.body = newBody;
+                    } else {
+                        // For expression body, traverse the expression
+                        c(node.body, { parent: node, insideIIFE: true });
+                    }
+                }
+            },
+            FunctionExpression(node: any, state: any, c: any) {
+                // For IIFE function expressions, manage hoisting like BlockStatement does
+                if (node.body && node.body.type === 'BlockStatement') {
+                    const newBody: any[] = [];
+                    node.body.body.forEach((stmt: any) => {
+                        scopeManager.enterHoistingScope();
+                        c(stmt, { parent: node.body, insideIIFE: true });
+                        const hoistedStmts = scopeManager.exitHoistingScope();
+                        newBody.push(...hoistedStmts);
+                        newBody.push(stmt);
+                    });
+                    node.body.body = newBody;
+                }
+            },
+            BlockStatement(node: any, state: any, c: any) {
+                // Nested blocks inside an IIFE (the `if`/`else` bodies that a Pine
+                // `switch` or multi-line `if` expression compiles to) need their own
+                // per-statement hoisting scope, exactly like the IIFE body above and
+                // the BlockStatement handlers of the return-statement / arrow-body
+                // walkers. Without it, `if (c) { return array.get(a, 0) }` hoists the
+                // `array.get` temp to the IIFE body, ahead of the `if`, so the untaken
+                // branch is evaluated anyway (and throws on an empty array).
+                const newBody: any[] = [];
+                node.body.forEach((stmt: any) => {
+                    scopeManager.enterHoistingScope();
+                    c(stmt, { ...state, parent: node });
+                    const hoistedStmts = scopeManager.exitHoistingScope();
+                    newBody.push(...hoistedStmts);
+                    newBody.push(stmt);
+                });
+                node.body = newBody;
+            },
+            SwitchStatement(node: any, state: any, c: any) {
+                // Traverse discriminant and all cases
+                if (node.discriminant) {
+                    node.discriminant.parent = node;
+                    c(node.discriminant, { parent: node });
+                }
+                if (node.cases) {
+                    node.cases.forEach((caseNode: any) => {
+                        caseNode.parent = node;
+                        // Preserve `insideIIFE`: a `switch` used as an expression is
+                    // emitted as an IIFE, so `:=` assignments in its arms are inside
+                    // the IIFE and must still be rewritten to `$.set(...)`. Dropping
+                    // the flag here left them as bare `name = …`, which leaks a host
+                    // global instead of updating the Pine variable.
+                    c(caseNode, { parent: node, insideIIFE: state.insideIIFE });
+                    });
+                }
+            },
+            SwitchCase(node: any, state: any, c: any) {
+                // Traverse test (the case value)
+                if (node.test) {
+                    node.test.parent = node;
+                    c(node.test, { parent: node, insideIIFE: state.insideIIFE });
+                }
+                // Traverse all consequent statements with hoisting management
+                if (node.consequent) {
+                    const newConsequent: any[] = [];
+                    node.consequent.forEach((stmt: any) => {
+                        scopeManager.enterHoistingScope();
+                        stmt.parent = node;
+                        c(stmt, { parent: node, insideIIFE: state.insideIIFE });
+                        const hoistedStmts = scopeManager.exitHoistingScope();
+                        newConsequent.push(...hoistedStmts);
+                        newConsequent.push(stmt);
+                    });
+                    node.consequent = newConsequent;
+                }
+            },
+            // A loop used as a value (`x = for i = 0 to 4 … close[i]`) lives in an IIFE: its counter
+            // must be registered as a loop variable, or `close[i]` reads a global `i` instead.
+            ForStatement(node: any, state: any, c: any) {
+                transformForStatement(node, scopeManager, (n: any) => c(n, { parent: node, insideIIFE: state.insideIIFE }));
+            },
+            WhileStatement(node: any, state: any, c: any) {
+                transformWhileStatement(node, scopeManager, (n: any) => c(n, { parent: node, insideIIFE: state.insideIIFE }));
+            },
+            AssignmentExpression(node: any, state: any, c: any) {
+                // Only transform assignment expressions inside IIFEs (e.g., while/for-as-expression)
+                // Don't transform assignments used as sub-expressions in normal initializers
+                // (e.g., let result = (val = 10) + 5 — the (val = 10) must remain a JS assignment)
+                if (!state.insideIIFE) return;
+
+                // Skip local IIFE variables (like __result) that aren't registered Pine Script vars
+                if (node.left.type === 'Identifier') {
+                    const [scopedName] = scopeManager.getVariable(node.left.name);
+                    if (scopedName === node.left.name && !scopeManager.isContextBound(node.left.name)) {
+                        // Unknown local variable — don't transform the assignment,
+                        // but still traverse the right-hand side for identifier transformations
+                        c(node.right, { parent: node });
+                        return;
+                    }
+                }
+                transformAssignmentExpression(node, scopeManager);
+            },
+        }
+    );
 }
 
 export function transformVariableDeclaration(varNode: any, scopeManager: ScopeManager): void {
@@ -339,6 +663,9 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
         // Transform non-context variables to use the context object
         const newName = scopeManager.addVariable(decl.id.name, varNode.kind);
         const kind = varNode.kind; // 'const', 'let', or 'var'
+        // Pine resolves a declaration's initializer before the new name exists, so
+        // `x = x + 1` in a block reads the outer `x` (TradingView shadowing).
+        const restoreDeclared = scopeManager.hideCurrentScopeVariable(decl.id.name);
 
         // Only treat as an array pattern variable when it actually has the destructured
         // MemberExpression shape (e.g. _tmp_0[0]) from the AnalysisPass rewrite.
@@ -363,213 +690,11 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
                 // Transform the function call arguments
                 transformCallExpression(decl.init, scopeManager);
             } else {
-                // Add parent references for proper function call detection
-                walk.recursive(
-                    decl.init,
-                    { parent: decl.init },
-                    {
-                        Identifier(node: any, state: any) {
-                            node.parent = state.parent;
-                            transformIdentifier(node, scopeManager);
-
-                            const isBinaryOperation = node.parent && node.parent.type === 'BinaryExpression';
-                            const isUnaryOperation = node.parent && node.parent.type === 'UnaryExpression';
-                            const isConditional = node.parent && node.parent.type === 'ConditionalExpression';
-                            const isGetCall =
-                                node.parent &&
-                                node.parent.type === 'CallExpression' &&
-                                node.parent.callee &&
-                                node.parent.callee.object &&
-                                node.parent.callee.object.name === CONTEXT_NAME &&
-                                node.parent.callee.property.name === 'get';
-
-                            if (node.type === 'Identifier' && (isBinaryOperation || isUnaryOperation || isConditional) && !isGetCall) {
-                                addArrayAccess(node, scopeManager);
-                            }
-                        },
-                        CallExpression(node: any, state: any, c: any) {
-                            // Set parent for the function name
-                            if (node.callee.type === 'Identifier') {
-                                node.callee.parent = node;
-                            }
-                            // Set parent for arguments
-                            node.arguments.forEach((arg: any) => {
-                                if (arg.type === 'Identifier') {
-                                    arg.parent = node;
-                                }
-                            });
-
-                            // If the callee is an IIFE (ArrowFunctionExpression or FunctionExpression), traverse it
-                            if (node.callee.type === 'ArrowFunctionExpression' || node.callee.type === 'FunctionExpression') {
-                                c(node.callee, { parent: node });
-                            }
-
-                            transformCallExpression(node, scopeManager);
-
-                            if (node.type !== 'CallExpression') return;
-
-                            // Traverse the callee if it's a MemberExpression (to handle obj.method())
-                            if (node.callee.type === 'MemberExpression') {
-                                c(node.callee, { parent: node });
-                            }
-
-                            // Continue walking the arguments
-                            node.arguments.forEach((arg) => c(arg, { parent: node }));
-                        },
-                        BinaryExpression(node: any, state: any, c: any) {
-                            // Set parent references for operands
-                            if (node.left.type === 'Identifier') {
-                                node.left.parent = node;
-                            }
-                            if (node.right.type === 'Identifier') {
-                                node.right.parent = node;
-                            }
-                            // Transform both operands
-                            c(node.left, { parent: node });
-                            c(node.right, { parent: node });
-                        },
-                        // LogicalExpression (`and`/`or`) and UnaryExpression
-                        // (`not`/unary `-`) need explicit visitors here so the
-                        // parent reference threaded into their children is the
-                        // expression itself — not the surrounding decl.init.
-                        // Without this, an Identifier inside `not a and not b`
-                        // sees state.parent === LogicalExpression instead of
-                        // UnaryExpression, the "unwrap as series-operand" path
-                        // never fires, and the JS emits `!a && !b` (always
-                        // false because `a`/`b` are Series objects).
-                        LogicalExpression(node: any, state: any, c: any) {
-                            if (node.left.type === 'Identifier') node.left.parent = node;
-                            if (node.right.type === 'Identifier') node.right.parent = node;
-                            c(node.left, { parent: node });
-                            c(node.right, { parent: node });
-                        },
-                        UnaryExpression(node: any, state: any, c: any) {
-                            if (node.argument.type === 'Identifier') node.argument.parent = node;
-                            c(node.argument, { parent: node });
-                        },
-                        MemberExpression(node: any, state: any, c: any) {
-                            // Set parent reference
-                            if (node.object && node.object.type === 'Identifier') {
-                                node.object.parent = node;
-                            }
-                            if (node.property && node.property.type === 'Identifier') {
-                                node.property.parent = node;
-                            }
-                            // Transform array indices first
-                            transformMemberExpression(node, '', scopeManager);
-                            // Then continue with object transformation
-                            if (node.type === 'CallExpression') {
-                                node.arguments.forEach((arg: any) => c(arg, { parent: node }));
-                            } else if (node.object) {
-                                c(node.object, { parent: node });
-                            }
-                        },
-                        AwaitExpression(node: any, state: any, c: any) {
-                            // Mark the argument as being inside an await
-                            if (node.argument) {
-                                node.argument._insideAwait = true;
-
-                                // Transform the argument
-                                c(node.argument, { parent: node });
-
-                                // After transformation, if the argument was hoisted and is now an identifier,
-                                // remove the await since it's already in the hoisted statement
-                                if (node.argument.type === 'Identifier' && node.argument._wasInsideAwait) {
-                                    // Replace the AwaitExpression with just the identifier
-                                    Object.assign(node, node.argument);
-                                }
-                            }
-                        },
-                        ArrowFunctionExpression(node: any, state: any, c: any) {
-                            // For IIFE arrow functions, manage hoisting like BlockStatement does
-                            // This prevents hoisted statements from escaping to the outer scope
-                            if (node.body) {
-                                if (node.body.type === 'BlockStatement') {
-                                    // Process each statement with its own hoisting scope
-                                    const newBody: any[] = [];
-                                    node.body.body.forEach((stmt: any) => {
-                                        scopeManager.enterHoistingScope();
-                                        c(stmt, { parent: node.body, insideIIFE: true });
-                                        const hoistedStmts = scopeManager.exitHoistingScope();
-                                        newBody.push(...hoistedStmts);
-                                        newBody.push(stmt);
-                                    });
-                                    node.body.body = newBody;
-                                } else {
-                                    // For expression body, traverse the expression
-                                    c(node.body, { parent: node, insideIIFE: true });
-                                }
-                            }
-                        },
-                        FunctionExpression(node: any, state: any, c: any) {
-                            // For IIFE function expressions, manage hoisting like BlockStatement does
-                            if (node.body && node.body.type === 'BlockStatement') {
-                                const newBody: any[] = [];
-                                node.body.body.forEach((stmt: any) => {
-                                    scopeManager.enterHoistingScope();
-                                    c(stmt, { parent: node.body, insideIIFE: true });
-                                    const hoistedStmts = scopeManager.exitHoistingScope();
-                                    newBody.push(...hoistedStmts);
-                                    newBody.push(stmt);
-                                });
-                                node.body.body = newBody;
-                            }
-                        },
-                        SwitchStatement(node: any, state: any, c: any) {
-                            // Traverse discriminant and all cases
-                            if (node.discriminant) {
-                                node.discriminant.parent = node;
-                                c(node.discriminant, { parent: node });
-                            }
-                            if (node.cases) {
-                                node.cases.forEach((caseNode: any) => {
-                                    caseNode.parent = node;
-                                    c(caseNode, { parent: node });
-                                });
-                            }
-                        },
-                        SwitchCase(node: any, state: any, c: any) {
-                            // Traverse test (the case value)
-                            if (node.test) {
-                                node.test.parent = node;
-                                c(node.test, { parent: node });
-                            }
-                            // Traverse all consequent statements with hoisting management
-                            if (node.consequent) {
-                                const newConsequent: any[] = [];
-                                node.consequent.forEach((stmt: any) => {
-                                    scopeManager.enterHoistingScope();
-                                    stmt.parent = node;
-                                    c(stmt, { parent: node });
-                                    const hoistedStmts = scopeManager.exitHoistingScope();
-                                    newConsequent.push(...hoistedStmts);
-                                    newConsequent.push(stmt);
-                                });
-                                node.consequent = newConsequent;
-                            }
-                        },
-                        AssignmentExpression(node: any, state: any, c: any) {
-                            // Only transform assignment expressions inside IIFEs (e.g., while/for-as-expression)
-                            // Don't transform assignments used as sub-expressions in normal initializers
-                            // (e.g., let result = (val = 10) + 5 — the (val = 10) must remain a JS assignment)
-                            if (!state.insideIIFE) return;
-
-                            // Skip local IIFE variables (like __result) that aren't registered Pine Script vars
-                            if (node.left.type === 'Identifier') {
-                                const [scopedName] = scopeManager.getVariable(node.left.name);
-                                if (scopedName === node.left.name && !scopeManager.isContextBound(node.left.name)) {
-                                    // Unknown local variable — don't transform the assignment,
-                                    // but still traverse the right-hand side for identifier transformations
-                                    c(node.right, { parent: node });
-                                    return;
-                                }
-                            }
-                            transformAssignmentExpression(node, scopeManager);
-                        },
-                    }
-                );
+                walkInitExpression(decl.init, scopeManager);
             }
         }
+
+        restoreDeclared();
 
         // Create the target variable reference using ASTFactory
         const targetVarRef = createScopedVariableReference(decl.id.name, scopeManager);
@@ -620,7 +745,8 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
 
                         if (namespaceName && methodName) {
                             const methodPath = `${namespaceName}.${methodName}`;
-                            if (FACTORY_METHODS.includes(methodPath)) {
+                            const isWholeInitializer = decl.init?.type === 'Identifier' && decl.init.name === d.id?.name;
+                            if (FACTORY_METHODS.includes(methodPath) || (isWholeInitializer && VAR_INIT_MUTATING_METHODS.includes(methodPath))) {
                                 // Wrap: `const temp = call(...)` → `const temp = () => call(...)`
                                 d.init = {
                                     type: 'ArrowFunctionExpression',
@@ -642,7 +768,13 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
             if (isArrowFunction || isArrayPatternVar) {
                 rightSide = decl.init;
             } else if (kind === 'var') {
-                rightSide = ASTFactory.createInitVarCall(targetVarRef, decl.init);
+                rightSide = ASTFactory.createInitVarCall(targetVarRef, decl.init, decl._varip === true);
+            } else if (decl._tupleArity !== undefined) {
+                const toTuple = ASTFactory.createCallExpression(
+                    ASTFactory.createMemberExpression(ASTFactory.createContextIdentifier(), ASTFactory.createIdentifier('toTuple')),
+                    [decl.init, ASTFactory.createLiteral(decl._tupleArity)]
+                );
+                rightSide = ASTFactory.createInitCall(targetVarRef, toTuple);
             } else {
                 rightSide = ASTFactory.createInitCall(
                     targetVarRef,
@@ -650,6 +782,11 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
                     isArrayInit ? decl.init.property : undefined
                 );
             }
+        } else if (kind !== 'var') {
+            // `let x;` is what codegen emits for an `if` used as a value whose branches hold
+            // statements: the branches then assign it with `$.set`, which only writes into a
+            // Series. Start the bar's value as na in the variable's series instead of dropping it.
+            rightSide = ASTFactory.createInitCall(targetVarRef, ASTFactory.createIdentifier('NaN'));
         } else {
             rightSide = ASTFactory.createIdentifier('undefined');
         }
@@ -719,7 +856,7 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
                 },
                 SwitchStatement(node: any, state: ScopeManager, c: any) {
                     node.discriminant.parent = node;
-                    c(node.discriminant, state);
+                    transformSwitchDiscriminant(node, state);
                     node.cases.forEach((caseNode: any) => {
                         caseNode.parent = node;
                         c(caseNode, state);
@@ -762,33 +899,22 @@ export function transformVariableDeclaration(varNode: any, scopeManager: ScopeMa
 
 export function transformForStatement(node: any, scopeManager: ScopeManager, c: any): void {
     scopeManager.setSuppressHoisting(true);
+    scopeManager.setInLoopTest(true);
     // Handle initialization
     if (node.init && node.init.type === 'VariableDeclaration') {
-        // Keep the original loop variable name
-        const decl = node.init.declarations[0];
-        const originalName = decl.id.name;
-        scopeManager.addLoopVariable(originalName, originalName);
+        // Keep the original loop variable names: the loop variable and, for range
+        // loops, the direction flag fixed at loop entry.
+        const declarations = node.init.declarations.map((decl: any) => {
+            scopeManager.addLoopVariable(decl.id.name, decl.id.name);
+            return { type: 'VariableDeclarator', id: { type: 'Identifier', name: decl.id.name }, init: decl.init };
+        });
+        node.init = { type: 'VariableDeclaration', kind: node.init.kind, declarations };
 
-        // Keep the original variable declaration
-        node.init = {
-            type: 'VariableDeclaration',
-            kind: node.init.kind,
-            declarations: [
-                {
-                    type: 'VariableDeclarator',
-                    id: {
-                        type: 'Identifier',
-                        name: originalName,
-                    },
-                    init: decl.init,
-                },
-            ],
-        };
-
-        // Transform any identifiers in the init expression
+        // Transform any identifiers in the init expressions
         // Must wrap Series identifiers in $.get() so the loop variable receives
         // the concrete value, not a raw Series object (e.g. `for i = bar_index to 0`).
-        if (decl.init) {
+        for (const decl of declarations) {
+            if (!decl.init) continue;
             walk.recursive(decl.init, scopeManager, {
                 Identifier(node: any, state: ScopeManager) {
                     if (!scopeManager.isLoopVariable(node.name) && !node.computed) {
@@ -928,6 +1054,7 @@ export function transformForStatement(node: any, scopeManager: ScopeManager, c: 
 
     // Transform the loop body
     scopeManager.setSuppressHoisting(false);
+    scopeManager.setInLoopTest(false);
 
     // Inject loop guard: hoist counter declaration before the loop
     const forGuardName = scopeManager.getNextLoopGuardName();
@@ -938,16 +1065,18 @@ export function transformForStatement(node: any, scopeManager: ScopeManager, c: 
     c(node.body, scopeManager);
     scopeManager.popScope();
 
-    // Prepend guard check as the first statement in the loop body
-    if (node.body.type === 'BlockStatement') {
-        node.body.body.unshift(forGuard.guardCheck);
+    // Prepend guard check as the first statement in the loop body. A braceless
+    // single-statement body (reachable only via PineTS-syntax input; native Pine
+    // always emits block bodies) is wrapped first so it is guarded too.
+    if (node.body.type !== 'BlockStatement') {
+        node.body = { type: 'BlockStatement', body: [node.body] };
     }
+    node.body.body.unshift(forGuard.guardCheck);
 
     // Clean up loop variable so it doesn't leak to outer scope
     // (prevents shadowing issues when the same name is reused later)
     if (node.init && node.init.type === 'VariableDeclaration') {
-        const decl = node.init.declarations[0];
-        scopeManager.removeLoopVariable(decl.id.name);
+        for (const decl of node.init.declarations) scopeManager.removeLoopVariable(decl.id.name);
     }
 }
 
@@ -955,53 +1084,16 @@ export function transformWhileStatement(node: any, scopeManager: ScopeManager, c
     // While-loop test conditions must NOT be hoisted — they're re-evaluated each iteration.
     // Suppress hoisting so namespace calls like array.size() stay inline.
     scopeManager.setSuppressHoisting(true);
+    scopeManager.setInLoopTest(true);
 
-    // Transform the test condition
-    // Must wrap Series identifiers in $.get() so comparisons use concrete
-    // values, not raw Series objects (e.g. `while bar_index > cnt`).
+    // Transform the test condition like an `if` test (series identifiers read with $.get,
+    // `na(x)` / namespace calls lowered once), with the calls kept inline.
     if (node.test) {
-        walk.recursive(node.test, scopeManager, {
-            Identifier(node: any, state: ScopeManager) {
-                if (!node.computed) {
-                    transformIdentifier(node, state);
-                    if (node.type === 'Identifier') {
-                        const isNamespaceObject =
-                            scopeManager.isContextBound(node.name) &&
-                            node.parent &&
-                            node.parent.type === 'MemberExpression' &&
-                            node.parent.object === node;
-                        if (!isNamespaceObject) {
-                            node.computed = true;
-                            addArrayAccess(node, state);
-                        }
-                    }
-                }
-            },
-            MemberExpression(node: any, state: ScopeManager, c: any) {
-                transformMemberExpression(node, '', scopeManager);
-                // Recurse into non-namespace objects for user variable resolution
-                if (node.type === 'MemberExpression' && node.object) {
-                    if (node.object.type !== 'Identifier' || !scopeManager.isContextBound(node.object.name)) {
-                        c(node.object, state);
-                    }
-                }
-            },
-            CallExpression(node: any, state: ScopeManager, c: any) {
-                // Transform namespace method calls inline (no hoisting)
-                node.callee.parent = node;
-                c(node.callee, state);
-                transformCallExpression(node, state);
-                // Also traverse arguments
-                if (node.arguments) {
-                    for (const arg of node.arguments) {
-                        c(arg, state);
-                    }
-                }
-            },
-        });
+        transformExpression(node.test, scopeManager);
     }
 
     scopeManager.setSuppressHoisting(false);
+    scopeManager.setInLoopTest(false);
 
     // Inject loop guard: hoist counter declaration before the loop
     const whileGuardName = scopeManager.getNextLoopGuardName();
@@ -1013,10 +1105,12 @@ export function transformWhileStatement(node: any, scopeManager: ScopeManager, c
     c(node.body, scopeManager);
     scopeManager.popScope();
 
-    // Prepend guard check as the first statement in the loop body
-    if (node.body.type === 'BlockStatement') {
-        node.body.body.unshift(whileGuard.guardCheck);
+    // Prepend guard check as the first statement in the loop body. A braceless
+    // body (PineTS-syntax only) is wrapped first so it is guarded too.
+    if (node.body.type !== 'BlockStatement') {
+        node.body = { type: 'BlockStatement', body: [node.body] };
     }
+    node.body.body.unshift(whileGuard.guardCheck);
 }
 
 export function transformExpression(node: any, scopeManager: ScopeManager): void {
@@ -1029,6 +1123,13 @@ export function transformExpression(node: any, scopeManager: ScopeManager): void
             if (node.object && node.object.type === 'Identifier'
                 && !scopeManager.isContextBound(node.object.name)
                 && !node.computed) {
+                node.object.parent = node;
+                c(node.object, state);
+            }
+            // Member chains (`pts.last().price`, `o.inner.body`): lower the object
+            // first so the chain's base is scoped.
+            else if (node.object && !node.computed
+                && (node.object.type === 'CallExpression' || node.object.type === 'MemberExpression')) {
                 node.object.parent = node;
                 c(node.object, state);
             }
@@ -1101,11 +1202,34 @@ export function transformExpression(node: any, scopeManager: ScopeManager): void
     });
 }
 
+/**
+ * Lowers a `switch` statement's discriminant like an `if` test: a built-in series in it
+ * (`switch bar_index % 5`) is read at the current bar; walked as a plain expression it stayed a
+ * Series object and no case ever matched.
+ */
+export function transformSwitchDiscriminant(node: any, scopeManager: ScopeManager): void {
+    scopeManager.pushScope('if');
+    try {
+        transformExpression(node.discriminant, scopeManager);
+    } finally {
+        scopeManager.popScope();
+    }
+}
+
 export function transformIfStatement(node: any, scopeManager: ScopeManager, c: any): void {
+    // The frame of the first `if` of an `else if` chain: history series in any of the chain's
+    // conditions are recorded there (see `ScopeManager.setChainHoistFrame`).
+    const chainFrame = node._chainHoistFrame ?? scopeManager.getCurrentHoistingScope();
+
     // Transform the test condition
     if (node.test) {
         scopeManager.pushScope('if');
-        transformExpression(node.test, scopeManager);
+        const prev = node._chainHoistFrame ? scopeManager.setChainHoistFrame(node._chainHoistFrame) : undefined;
+        try {
+            transformExpression(node.test, scopeManager);
+        } finally {
+            if (node._chainHoistFrame) scopeManager.restoreChainHoistFrame(prev ?? null);
+        }
         scopeManager.popScope();
     }
 
@@ -1117,9 +1241,52 @@ export function transformIfStatement(node: any, scopeManager: ScopeManager, c: a
     // Transform the else branch (alternate) if it exists
     if (node.alternate) {
         scopeManager.pushScope('els');
-        c(node.alternate, scopeManager);
+        if (node.alternate.type === 'IfStatement') {
+            // An `else if` condition runs only when the earlier branches were not taken, so the
+            // calls hoisted out of it must land inside the else branch, not before the whole `if`.
+            if (chainFrame) node.alternate._chainHoistFrame = chainFrame;
+            const block = { type: 'BlockStatement', body: [node.alternate] };
+            c(block, scopeManager);
+            node.alternate = block.body.length === 1 && block.body[0].type === 'IfStatement' ? block.body[0] : block;
+        } else {
+            c(node.alternate, scopeManager);
+        }
         scopeManager.popScope();
     }
+}
+
+/**
+ * Lowers the object of a non-computed member access before the access itself, as the
+ * main walker does, so the base of a chain (`m0.body`, `pts.last().price`) is scoped.
+ * Computed accesses (`x[1]`) keep their raw object for `transformMemberExpression`.
+ */
+function lowerMemberObject(node: any, scopeManager: ScopeManager, c: any): void {
+    const obj = node.object;
+    if (!obj || node.computed) return;
+    if (obj.type === 'Identifier') {
+        if (scopeManager.isContextBound(obj.name)) return;
+        obj.parent = node;
+        transformIdentifier(obj, scopeManager);
+    } else if (obj.type === 'MemberExpression' || (obj.type === 'CallExpression' && !isContextCall(obj))) {
+        obj.parent = node;
+        c(obj, scopeManager);
+    }
+}
+
+/** `$.get(...)`, `$.param(...)`: already lowered, its arguments must not be walked again. */
+function isContextCall(node: any): boolean {
+    return node.callee?.type === 'MemberExpression' && node.callee.object?.type === 'Identifier' && node.callee.object.name === CONTEXT_NAME;
+}
+
+/** An already-scoped variable reference: `$.const.x`, `$.let.x`, `$.var.x`, `$.params.x`. */
+function isContextVariableRef(node: any): boolean {
+    const obj = node.object;
+    return (
+        obj?.type === 'MemberExpression' &&
+        obj.object?.type === 'Identifier' &&
+        obj.object.name === CONTEXT_NAME &&
+        ['const', 'let', 'var', 'params'].includes(obj.property?.name)
+    );
 }
 
 export function transformReturnStatement(node: any, scopeManager: ScopeManager): void {
@@ -1136,24 +1303,21 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                         return ASTFactory.createGetCall(element, 0);
                     }
 
-                    // Transform non-context-bound variables
-                    return createScopedVariableAccess(element.name, scopeManager);
-                } else if (element.type === 'MemberExpression') {
-                    // Check if this is a context variable reference ($.const.xxx, $.let.xxx, etc.)
-                    const isContextVarRef =
-                        element.object &&
-                        element.object.type === 'MemberExpression' &&
-                        element.object.object &&
-                        element.object.object.type === 'Identifier' &&
-                        element.object.object.name === '$' &&
-                        element.object.property &&
-                        ['const', 'let', 'var', 'params'].includes(element.object.property.name);
-
-                    if (isContextVarRef) {
-                        // Use $.get($.const.xxx, 0) instead of $.const.xxx[0]
-                        return ASTFactory.createGetCall(element, 0);
+                    // Function parameters stay plain JS locals — scoping them to
+                    // `$.let.<param>` resolves to nothing, so a bare parameter in a
+                    // returned tuple (`f(a) => [a, a * 2]`) came back as undefined.
+                    if (scopeManager.isLocalSeriesVar(element.name)) {
+                        const plainIdentifier = ASTFactory.createIdentifier(element.name);
+                        plainIdentifier._skipTransformation = true;
+                        return ASTFactory.createGetCall(plainIdentifier, 0);
                     }
 
+                    // Transform non-context-bound variables
+                    return createScopedVariableAccess(element.name, scopeManager);
+                } else if (element.type === 'MemberExpression' && isContextVariableRef(element)) {
+                    // Use $.get($.const.xxx, 0) instead of $.const.xxx[0]
+                    return ASTFactory.createGetCall(element, 0);
+                } else if (element.type === 'MemberExpression' && element.computed) {
                     // Context-bound computed subscripts (`bar_index[len]`,
                     // `close[n]`, ...) in a return tuple must be lowered to
                     // `$.get(series, idx)` like everywhere else. This block used
@@ -1164,6 +1328,9 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                     transformMemberExpression(element, '', scopeManager);
                     return element;
                 } else if (
+                    // Field chains (`bar.buy`, `pts.last().price`) go through the walker so
+                    // their object is lowered first.
+                    element.type === 'MemberExpression' ||
                     element.type === 'BinaryExpression' ||
                     element.type === 'LogicalExpression' ||
                     element.type === 'ConditionalExpression' ||
@@ -1179,7 +1346,8 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                                 node._arrayAccessed = true;
                             }
                         },
-                        MemberExpression(node: any) {
+                        MemberExpression(node: any, state: ScopeManager, c: any) {
+                            lowerMemberObject(node, state, c);
                             transformMemberExpression(node, '', scopeManager);
                         },
                         CallExpression(node: any, state: ScopeManager, c: any) {
@@ -1271,6 +1439,19 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
             ) {
                 transformIdentifier(node.argument.object, scopeManager);
             }
+            // Field chain: `return t.lastHigh.c`. The root identifier must be lowered
+            // like the single-hop case above; left raw it is the series wrapper (a
+            // parameter) or an unscoped name (a local or global) and the first hop
+            // reads undefined.
+            else if (!node.argument.computed && node.argument.object.type === 'MemberExpression') {
+                let root: any = node.argument.object;
+                while (root.type === 'MemberExpression' && !root.computed) {
+                    root = root.object;
+                }
+                if (root.type === 'Identifier' && !scopeManager.isContextBound(root.name) && !scopeManager.isLoopVariable(root.name)) {
+                    transformIdentifier(root, scopeManager);
+                }
+            }
             // UDT-field subscript on a function parameter: `return b.field[N]`
             // where `b` is a UDT-typed parameter. The chain's leaf must be a
             // registered UDT instance for the rewrite to fire — see
@@ -1301,12 +1482,18 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                 // For context-bound identifiers, add [0] array access if not already an array access
                 node.argument = ASTFactory.createArrayAccess(node.argument, 0);
             } else if (node.argument.type === 'MemberExpression') {
-                // `func(...)[N]` as a direct return value: route through
+                // `func(...)[N]` / `ta.nvi[N]` as a direct return value: route through
                 // transformMemberExpression so the call-result history ref is
                 // lowered to `$.get($.param(...), N)` (a scalar). Otherwise the
                 // return path leaves a raw subscript on a scalar (→ NaN).
-                if (node.argument.computed && node.argument.object.type === 'CallExpression') {
+                if (
+                    node.argument.computed &&
+                    (HISTORY_VALUE_OBJECT_TYPES.includes(node.argument.object.type) || isNamespaceVariable(node.argument.object, scopeManager))
+                ) {
                     transformMemberExpression(node.argument, '', scopeManager);
+                    if (node.argument._historyTransformed) {
+                        node.argument.arguments[1] = transformHistoryOffset(node.argument.arguments[1], scopeManager);
+                    }
                 }
                 // For member expressions, check if the object is context-bound
                 else if (
@@ -1359,7 +1546,8 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                             node._arrayAccessed = true;
                         }
                     },
-                    MemberExpression(node: any) {
+                    MemberExpression(node: any, state: ScopeManager, c: any) {
+                        lowerMemberObject(node, state, c);
                         transformMemberExpression(node, '', scopeManager);
                     },
                     // When an arrow function's last statement is an assignment
@@ -1369,7 +1557,16 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                     // LHS as a MemberExpression — which doesn't rewrite the
                     // root identifier of an assignment LHS — and `tracker`
                     // leaks bare → "ReferenceError: tracker is not defined".
-                    AssignmentExpression(node: any, state: ScopeManager) {
+                    AssignmentExpression(node: any, state: ScopeManager, c: any) {
+                        // A local of a returned IIFE (`float s = 0.0` in a switch arm) is a plain JS
+                        // variable, as in walkInitExpression: `s += i` must not become `$.set($.let.s, …)`.
+                        if (node.left.type === 'Identifier') {
+                            const [scopedName] = state.getVariable(node.left.name);
+                            if (scopedName === node.left.name && !state.isContextBound(node.left.name)) {
+                                c(node.right, state);
+                                return;
+                            }
+                        }
                         transformAssignmentExpression(node, state);
                     },
                     // c is the callback function for recursion (acorn-walk)
@@ -1385,6 +1582,14 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                     BinaryExpression(node: any, state: any, c: any) {
                         c(node.left, state);
                         c(node.right, state);
+                    },
+                    // Loops inside a returned IIFE (a switch arm that ends in a loop): the header's
+                    // counter must stay a raw JS local (`i++`, not `$.get(i, 0)++`).
+                    ForStatement(node: any, state: ScopeManager, c: any) {
+                        transformForStatement(node, state, c);
+                    },
+                    WhileStatement(node: any, state: ScopeManager, c: any) {
+                        transformWhileStatement(node, state, c);
                     },
                     ArrowFunctionExpression(node: any, state: any, c: any) {
                         // For IIFE arrow functions, manage hoisting like BlockStatement does
@@ -1420,7 +1625,7 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
                     },
                     SwitchStatement(node: any, state: ScopeManager, c: any) {
                         node.discriminant.parent = node;
-                        c(node.discriminant, state);
+                        transformSwitchDiscriminant(node, state);
                         node.cases.forEach((caseNode: any) => {
                             caseNode.parent = node;
                             c(caseNode, state);
@@ -1464,6 +1669,71 @@ export function transformReturnStatement(node: any, scopeManager: ScopeManager):
     }
 }
 
+/**
+ * A parameter whose history the (transformed) body reads, `$.get(s, k)` with `k` other than 0, gets its
+ * own series at the call site, advanced on each bar the function runs: TradingView reads `s[1]` as the
+ * value of the previous call (a function called on even bars only reads close[2] there).
+ */
+function localizeParamHistory(node: any): void {
+    const params: string[] = node.params
+        .map((p: any) => (p.type === 'AssignmentPattern' ? p.left?.name : p.type === 'Identifier' ? p.name : undefined))
+        .filter((n: any) => typeof n === 'string');
+    if (!params.length) return;
+    const names = new Set(params);
+    const read = new Set<string>();
+    // transformed nodes may point back to their parent
+    const seen = new Set<any>();
+    const visit = (n: any): void => {
+        if (!n || typeof n !== 'object' || seen.has(n)) return;
+        seen.add(n);
+        if (Array.isArray(n)) {
+            n.forEach(visit);
+            return;
+        }
+        if (
+            n.type === 'CallExpression' &&
+            n.callee?.type === 'MemberExpression' &&
+            n.callee.object?.type === 'Identifier' &&
+            n.callee.object.name === CONTEXT_NAME &&
+            n.callee.property?.name === 'get' &&
+            n.arguments[0]?.type === 'Identifier' &&
+            names.has(n.arguments[0].name) &&
+            !(n.arguments[1]?.type === 'Literal' && n.arguments[1].value === 0)
+        ) {
+            read.add(n.arguments[0].name);
+        }
+        for (const key of Object.keys(n)) if (key !== 'parent' && key !== 'loc') visit(n[key]);
+    };
+    visit(node.body.body);
+    if (!read.size) return;
+    const rebinds = params
+        .filter((name) => read.has(name))
+        .map((name) => {
+            const key = {
+                type: 'BinaryExpression',
+                operator: '+',
+                left: ASTFactory.createMemberExpression(ASTFactory.createIdentifier('$$'), ASTFactory.createIdentifier('id')),
+                right: { type: 'Literal', value: `_cp_${name}`, raw: JSON.stringify(`_cp_${name}`) },
+            };
+            const stmt: any = {
+                type: 'ExpressionStatement',
+                expression: {
+                    type: 'AssignmentExpression',
+                    operator: '=',
+                    left: ASTFactory.createIdentifier(name),
+                    right: ASTFactory.createCallExpression(
+                        ASTFactory.createMemberExpression(ASTFactory.createContextIdentifier(), ASTFactory.createIdentifier('callParam')),
+                        [ASTFactory.createIdentifier(name), key],
+                    ),
+                },
+            };
+            stmt._skipTransformation = true;
+            return stmt;
+        });
+    // after `const $$ = $.peekCtx()`
+    node.body.body.splice(1, 0, ...rebinds);
+}
+
 export function transformFunctionDeclaration(node: any, scopeManager: ScopeManager, c: any): void {
     // Note: We don't register parameters here anymore, that's done in the AnalysisPass.
 
@@ -1488,6 +1758,18 @@ export function transformFunctionDeclaration(node: any, scopeManager: ScopeManag
         // Inject the _callId declaration at the start of the body
         node.body.body.unshift(callIdDecl);
 
+        // A default naming a script-declared value (an enum member such as `Sig.dn`) is resolved in
+        // the enclosing scope, like the same expression at a call site. Built-in defaults such as
+        // `close` stay raw so the parameter keeps the series' history.
+        for (const param of node.params) {
+            const value = param.type === 'AssignmentPattern' ? param.right : null;
+            let root = value;
+            while (root?.type === 'MemberExpression') root = root.object;
+            if (value?.type === 'MemberExpression' && root?.type === 'Identifier' && !scopeManager.isContextBound(root.name)) {
+                c(value, scopeManager);
+            }
+        }
+
         scopeManager.pushScope('fn');
 
         // Register function parameters as local series variables
@@ -1500,9 +1782,9 @@ export function transformFunctionDeclaration(node: any, scopeManager: ScopeManag
         // context (`$.let.<name>` → undefined) instead of the JS parameter.
         node.params.forEach((param: any) => {
             if (param.type === 'Identifier') {
-                scopeManager.addLocalSeriesVar(param.name);
+                scopeManager.addFunctionParam(param.name);
             } else if (param.type === 'AssignmentPattern' && param.left?.type === 'Identifier') {
-                scopeManager.addLocalSeriesVar(param.left.name);
+                scopeManager.addFunctionParam(param.left.name);
             }
         });
 
@@ -1542,14 +1824,17 @@ export function transformFunctionDeclaration(node: any, scopeManager: ScopeManag
         }
 
         // Just delegate to the callback to continue the recursion
+        scopeManager.enterFunctionHoistingRoot();
         c(node.body, scopeManager);
+        scopeManager.exitFunctionHoistingRoot();
+        localizeParamHistory(node);
 
         // Clean up: remove function parameters from local series vars after exiting function scope
         node.params.forEach((param: any) => {
             if (param.type === 'Identifier') {
-                scopeManager.removeLocalSeriesVar(param.name);
+                scopeManager.removeFunctionParam(param.name);
             } else if (param.type === 'AssignmentPattern' && param.left?.type === 'Identifier') {
-                scopeManager.removeLocalSeriesVar(param.left.name);
+                scopeManager.removeFunctionParam(param.left.name);
             }
         });
         if (paramTypes) {

@@ -12,9 +12,14 @@ import { put_all as put_all_factory } from './methods/put_all';
 import { remove as remove_factory } from './methods/remove';
 import { size as size_factory } from './methods/size';
 import { values as values_factory } from './methods/values';
+import { spreadNamedArgs } from '../namedArgs';
+import { MAP_PARAMS } from '../collectionParams';
+import { BoundedPineMap } from './capacity';
 
 export class PineMapObject {
-    public map: Map<any, any>;
+    private _map: BoundedPineMap;
+    // 'string' for map<K, string>, whose missing keys read as the na string ("")
+    public valueType?: string;
     private _clear: any;
     private _contains: any;
     private _copy: any;
@@ -27,7 +32,7 @@ export class PineMapObject {
     private _values: any;
 
     constructor(public context: any) {
-        this.map = new Map();
+        this._map = new BoundedPineMap(context);
         this._clear = clear_factory(this.context);
         this._contains = contains_factory(this.context);
         this._copy = copy_factory(this.context);
@@ -40,47 +45,55 @@ export class PineMapObject {
         this._values = values_factory(this.context);
     }
 
+    get map(): Map<any, any> { return this._map; }
+    set map(value: Map<any, any>) {
+        // Build the replacement completely before making it visible to callers.
+        const next = new BoundedPineMap(this.context);
+        for (const [key, entry] of value) next.set(key, entry);
+        this._map = next;
+    }
+
     toString(): string {
         return `PineMapObject(${this.map.size})`;
     }
 
     clear(...args: any[]) {
-        return this._clear(this, ...args);
+        return this._clear(this, ...spreadNamedArgs(args, MAP_PARAMS.clear, 1));
     }
 
     contains(...args: any[]) {
-        return this._contains(this, ...args);
+        return this._contains(this, ...spreadNamedArgs(args, MAP_PARAMS.contains, 1));
     }
 
     copy(...args: any[]) {
-        return this._copy(this, ...args);
+        return this._copy(this, ...spreadNamedArgs(args, MAP_PARAMS.copy, 1));
     }
 
     get(...args: any[]) {
-        return this._get(this, ...args);
+        return this._get(this, ...spreadNamedArgs(args, MAP_PARAMS.get, 1));
     }
 
     keys(...args: any[]) {
-        return this._keys(this, ...args);
+        return this._keys(this, ...spreadNamedArgs(args, MAP_PARAMS.keys, 1));
     }
 
     put(...args: any[]) {
-        return this._put(this, ...args);
+        return this._put(this, ...spreadNamedArgs(args, MAP_PARAMS.put, 1));
     }
 
     put_all(...args: any[]) {
-        return this._put_all(this, ...args);
+        return this._put_all(this, ...spreadNamedArgs(args, MAP_PARAMS.put_all, 1));
     }
 
     remove(...args: any[]) {
-        return this._remove(this, ...args);
+        return this._remove(this, ...spreadNamedArgs(args, MAP_PARAMS.remove, 1));
     }
 
     size(...args: any[]) {
-        return this._size(this, ...args);
+        return this._size(this, ...spreadNamedArgs(args, MAP_PARAMS.size, 1));
     }
 
     values(...args: any[]) {
-        return this._values(this, ...args);
+        return this._values(this, ...spreadNamedArgs(args, MAP_PARAMS.values, 1));
     }
 }

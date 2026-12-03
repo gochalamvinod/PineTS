@@ -2,14 +2,18 @@
 // Copyright (C) 2026 LuxAlgo
 
 import { IProvider, ISymbolInfo } from './marketData/IProvider';
+import type { SourceMode } from './security/SourceMode';
 import { PineArray } from './namespaces/array/array.index';
 import { PineMap } from './namespaces/map/map.index';
 import { PineMatrix } from './namespaces/matrix/matrix.index';
+import { PineMatrixObject } from './namespaces/matrix/PineMatrixObject';
 import { Barstate } from './namespaces/Barstate';
 import { Session } from './namespaces/Session';
 import { Core, NAHelper, AlertHelper } from './namespaces/Core';
+import type { AlertEvent } from './namespaces/alertEvents';
 import { PineColor } from './namespaces/color/PineColor';
-import { TimeHelper, TimeComponentHelper, EXTRACTORS, getDatePartsInTimezone } from './namespaces/Time';
+import { TimeHelper, TimeComponentHelper, EXTRACTORS } from './namespaces/Time';
+import { tradingDayOf } from './namespaces/tradingPeriod';
 import { Input } from './namespaces/input/input.index';
 import PineMath from './namespaces/math/math.index';
 import { PineRequest } from './namespaces/request/request.index';
@@ -30,8 +34,29 @@ import { BoxHelper } from './namespaces/box/BoxHelper';
 import { LinefillHelper } from './namespaces/linefill/LinefillHelper';
 import { PolylineHelper } from './namespaces/polyline/PolylineHelper';
 import { TableHelper } from './namespaces/table/TableHelper';
+import { FootprintHelper } from './namespaces/footprint/FootprintHelper';
+import { VolumeRowHelper } from './namespaces/footprint/VolumeRowHelper';
 import { Ticker } from './namespaces/Ticker';
+import { isScalarHelper } from './namespaces/utils';
+import { receiverMatchesMethod } from './namespaces/methodDispatch';
+import { BUILTIN_METHOD_NAMES } from './transpiler/settings';
+import { PineRuntimeError } from './errors/PineRuntimeError';
+import type { IImportResolver } from './imports/IImportResolver';
+import { ExecutionBudget } from './security/ExecutionBudget';
 import type { IndicatorOptions } from './types/PineTypes';
+import type { IPineInput } from './Indicator/types';
+import { PineArrayObject, PineArrayType } from './namespaces/array/PineArrayObject';
+import { arrayStore } from './namespaces/array/capacity';
+import { matrixStore } from './namespaces/matrix/capacity';
+import { DRAWING_PARAMS } from './namespaces/drawingParams';
+import { withNamedArgs } from './namespaces/namedArgs';
+
+// Stand-in for an na drawing in getter / setter calls: getters return na (`get_text` and
+// `get_tooltip` the na string), setters and anything else do nothing.
+const NA_DRAWING: any = new Proxy(
+    {},
+    { get: (_target, prop) => (prop === 'get_text' || prop === 'get_tooltip' ? () => '' : () => NaN) },
+);
 
 export class Context {
     public data: any = {
@@ -56,16 +81,31 @@ export class Context {
     public dataVersion: number = 0; // Incremented when market data changes (streaming mode)
 
     public __maxLoops: number = 500000;
+    public readonly executionBudget: ExecutionBudget;
     public NA: any = NaN;
 
     /** Runtime warnings (OOB access, etc.) — non-blocking, script continues. */
     public warnings: { message: string; method?: string; bar: number }[] = [];
 
-    /** Alert events emitted by alert() and alertcondition() calls. */
-    public alerts: { type: string; id: string; message: string; title?: string; freq?: string; bar_index: number; time: number }[] = [];
+    /** Alert events emitted by alert() and alertcondition() calls, and by strategy order fills. */
+    public alerts: AlertEvent[] = [];
 
     /** Alert mode: 'realtime' = only fire on live bars (TV behavior), 'all' = fire on every bar (backtest). */
     public _alertMode: 'realtime' | 'all' = 'realtime';
+
+    /** First realtime bar (barstate.isrealtime); `length` when no loaded bar receives live data. */
+    public _realtimeFromIdx?: number;
+
+    /** Input declarations of the running Pine source, read lazily (the default strategy alert message lists them). */
+    public _inputsMeta?: () => IPineInput[];
+
+    /** The strategy broker trades on the tick grid (see PineTS.setFillsOnTickGrid). */
+    public _fillsOnTickGrid: boolean = false;
+
+    /** Resolver of `import`ed libraries (see PineTS.setImportResolver), inherited by request.* secondary contexts. */
+    public importResolver: IImportResolver | null = null;
+    /** The current bar's raw prices while the broker works on its tick-grid copy. */
+    public _rawBar?: { open: number; high: number; low: number; close: number };
 
     /** Name-keyed map of declaration-prop overrides from `Indicator.prop`. Layered on top of
      *  the source's `indicator()`/`strategy()` call args inside the per-bar handlers
@@ -128,6 +168,10 @@ export class Context {
     public source: IProvider | any[];
     public tickerId: string;
     public timeframe: string = '';
+    /** `//@version=` of the running Pine Script source; null for PineTS syntax. */
+    public pineVersion: number | null = null;
+    /** Trust decision from the primary run, inherited by secondary requests. */
+    public sourceMode: SourceMode = 'nativePine';
     public limit: number;
     public sDate: number;
     public eDate: number;
@@ -140,6 +184,9 @@ export class Context {
     public viewportRight: number | undefined = undefined;
 
     public pineTSCode: Function | String;
+    /** The transpiled function this context runs (what request.security
+     *  secondaries run when their call site has no slice). */
+    public transpiledFn: Function | null = null;
 
     public inputs: Record<string, any> = {};
 
@@ -153,6 +200,7 @@ export class Context {
         eDate,
         fullContext,
         inputs,
+        executionBudget,
     }: {
         marketData: any;
         source: IProvider | any[];
@@ -163,6 +211,7 @@ export class Context {
         eDate?: number;
         fullContext?: Context;
         inputs?: Record<string, any>;
+        executionBudget?: ExecutionBudget;
     }) {
         this.marketData = marketData;
         this.source = source;
@@ -172,7 +221,8 @@ export class Context {
         this.sDate = sDate;
         this.eDate = eDate;
         this.fullContext = fullContext || this;
-        this.inputs = inputs || {};
+        this.executionBudget = executionBudget ?? fullContext?.executionBudget ?? new ExecutionBudget();
+        this.inputs = Object.assign(Object.create(null), inputs || {});
         // console.log('Context initialized with inputs keys:', Object.keys(this.inputs));
         // Initialize core functions
         const core = new Core(this);
@@ -183,6 +233,7 @@ export class Context {
 
             nz: core.nz.bind(core),
             indicator: core.indicator.bind(core),
+            library: core.library.bind(core),
             fixnan: core.fixnan.bind(core),
             alertcondition: core.alertcondition.bind(core),
             alert: new AlertHelper(this),
@@ -260,17 +311,29 @@ export class Context {
             get timenow() {
                 return new Date().getTime();
             },
+            // Best ask / bid are only defined on the 1T timeframe, which PineTS has no data for.
+            get ask() {
+                return NaN;
+            },
+            get bid() {
+                return NaN;
+            },
             get time_tradingday() {
-                // TradingView returns 00:00 UTC of the trading day the bar belongs to.
-                // For daily+ timeframes on 24/7 markets, this equals the bar's close date
-                // (i.e. the date the bar settles / completes).
+                // 00:00 UTC of the trading day holding the bar's last moment: the bar's own day on
+                // intraday and daily bars, the last day of the week on a weekly bar.
                 const closeTime = Series.from(_this.data.closeTime).get(0);
                 if (isNaN(closeTime)) return NaN;
-                const timezone = _this.pine?.syminfo?.timezone || 'UTC';
-                const parts = getDatePartsInTimezone(closeTime, timezone);
-                return Date.UTC(parts.year, parts.month - 1, parts.day, 0, 0, 0);
+                const syminfo = _this.pine?.syminfo;
+                return tradingDayOf(closeTime - 1, syminfo?.timezone || 'UTC', syminfo?.session);
             },
             get inputs() {
+                // Native Pine can reference this legacy builtin directly, bypassing
+                // input.* resolution. Never expose caller-owned host objects there.
+                for (const value of Object.values(_this.inputs)) {
+                    if (value !== null && value !== undefined && !['string', 'number', 'boolean'].includes(typeof value)) {
+                        throw new TypeError('Pine inputs require primitive override values');
+                    }
+                }
                 return _this.inputs;
             },
             log: new Log(this),
@@ -322,11 +385,11 @@ export class Context {
         const chartHelper = new ChartHelper(this);
         this.pine['chart'] = {
             param: chartHelper.param.bind(chartHelper),
-            bg_color: chartHelper.bg_color.bind(chartHelper),
-            fg_color: chartHelper.fg_color.bind(chartHelper),
-            // Chart-type predicates are Pine VARIABLES (`chart.is_heikinashi`, no call) —
-            // exposed as getters so bare member access yields the boolean, like the
-            // visible-range built-ins below.
+            // Chart colors and chart-type predicates are Pine VARIABLES (`chart.fg_color`,
+            // `chart.is_heikinashi`, no call) — exposed as getters so bare member access
+            // yields the value, like the visible-range built-ins below.
+            get bg_color() { return chartHelper.bg_color(); },
+            get fg_color() { return chartHelper.fg_color(); },
             get is_standard() { return chartHelper.is_standard(); },
             get is_heikinashi() { return chartHelper.is_heikinashi(); },
             get is_kagi() { return chartHelper.is_kagi(); },
@@ -367,6 +430,8 @@ export class Context {
                 'set_style',
                 'set_textalign',
                 'set_tooltip',
+                'set_text_font_family',
+                'set_text_formatting',
                 'set_point',
                 'set_xloc',
                 'set_yloc',
@@ -401,7 +466,7 @@ export class Context {
             'label',
         );
         Object.defineProperty(this.pine['label'], 'all', {
-            get: () => labelHelper.all,
+            get: () => new PineArrayObject(labelHelper.all, PineArrayType.label, this),
         });
 
         // line namespace
@@ -443,7 +508,7 @@ export class Context {
             'line',
         );
         Object.defineProperty(this.pine['line'], 'all', {
-            get: () => lineHelper.all,
+            get: () => new PineArrayObject(lineHelper.all, PineArrayType.line, this),
         });
 
         // box namespace
@@ -486,21 +551,23 @@ export class Context {
             'box',
         );
         Object.defineProperty(this.pine['box'], 'all', {
-            get: () => boxHelper.all,
+            get: () => new PineArrayObject(boxHelper.all, PineArrayType.box, this),
         });
 
         // linefill namespace
         const linefillHelper = new LinefillHelper(this);
+        // line.delete also deletes the linefills of that line
+        lineHelper.linefills = linefillHelper;
         this.bindContextObject(linefillHelper, ['any', 'new', 'param', 'set_color', 'get_line1', 'get_line2', 'delete'], 'linefill');
         Object.defineProperty(this.pine['linefill'], 'all', {
-            get: () => linefillHelper.all,
+            get: () => new PineArrayObject(linefillHelper.all, PineArrayType.linefill, this),
         });
 
         // polyline namespace
         const polylineHelper = new PolylineHelper(this);
         this.bindContextObject(polylineHelper, ['any', 'new', 'param', 'delete'], 'polyline');
         Object.defineProperty(this.pine['polyline'], 'all', {
-            get: () => polylineHelper.all,
+            get: () => new PineArrayObject(polylineHelper.all, PineArrayType.any, this),
         });
 
         // table namespace
@@ -525,6 +592,7 @@ export class Context {
                 'cell_set_text_halign',
                 'cell_set_text_valign',
                 'cell_set_text_font_family',
+                'cell_set_text_formatting',
                 'set_position',
                 'set_bgcolor',
                 'set_border_color',
@@ -535,11 +603,26 @@ export class Context {
             'table',
         );
         Object.defineProperty(this.pine['table'], 'all', {
-            get: () => tableHelper.all,
+            get: () => new PineArrayObject(tableHelper.all, PineArrayType.table, this),
         });
 
         // Register all drawing helpers for streaming rollback and plot sync
         this._drawingHelpers = [labelHelper, lineHelper, boxHelper, linefillHelper, polylineHelper, tableHelper];
+
+        // footprint / volume_row namespaces — read-only views over the objects that
+        // request.footprint() returns (no drawings, nothing to roll back).
+        const footprintHelper = new FootprintHelper(this);
+        this.bindContextObject(
+            footprintHelper,
+            ['any', 'param', 'buy_volume', 'sell_volume', 'total_volume', 'delta', 'poc', 'vah', 'val', 'rows', 'get_row_by_price'],
+            'footprint',
+        );
+        const volumeRowHelper = new VolumeRowHelper(this);
+        this.bindContextObject(
+            volumeRowHelper,
+            ['any', 'param', 'up_price', 'down_price', 'buy_volume', 'sell_volume', 'total_volume', 'delta', 'has_buy_imbalance', 'has_sell_imbalance'],
+            'volume_row',
+        );
 
         // color namespace
         const colorHelper = new PineColor(this);
@@ -591,8 +674,13 @@ export class Context {
         if (root && !this.pine[root]) this.pine[root] = {};
 
         const target = root ? this.pine[root] : this.pine;
+        const named = DRAWING_PARAMS[root];
         for (const entry of entries) {
             if (typeof instance[entry] === 'function') {
+                // Drawing helpers take named arguments too. Wrapped on the helper itself, so the
+                // objects' method syntax (`l.set_extend(extend = …)` → `helper.set_extend(l, {…})`)
+                // gets them as well.
+                if (named && named[entry]) instance[entry] = withNamedArgs(instance[entry].bind(instance), named[entry]);
                 target[entry] = instance[entry].bind(instance);
             } else {
                 target[entry] = instance[entry];
@@ -601,6 +689,24 @@ export class Context {
     }
 
     //#region [Runtime functions] ===========================
+
+    /**
+     * Normalizes the right-hand side of a tuple declaration (`[a, b] = ...`) to the
+     * double-bracket tuple convention `[[a, b]]` expected by `init()`.
+     *
+     * Function returns and request.* results are already double-bracketed, but a
+     * tuple produced by an if / switch / loop expression arrives flat (`[a, b]`),
+     * and a local block that returned nothing (an `if` without `else`, a loop that
+     * never ran) arrives as na: Pine yields na for every item in that case.
+     * No Pine value is a JS array (Pine arrays, maps, UDTs are objects), so a flat
+     * array here is always a single-bracket tuple, never a series.
+     */
+    toTuple(value: any, arity: number): any[][] {
+        if (Array.isArray(value)) {
+            return Array.isArray(value[0]) ? value : [value];
+        }
+        return [new Array(arity).fill(NaN)];
+    }
 
     /**
      * this function is used to initialize the target variable with the source array
@@ -631,23 +737,31 @@ export class Context {
 
         // If target doesn't exist, create new Series
         if (!trg) {
-            return new Series([value]);
+            return this.typedSeries([value], value);
         }
 
         // If target is already a Series, update it
         if (trg instanceof Series) {
             trg.data[trg.data.length - 1] = value;
+            if (typeof value === 'boolean' && this.pineVersion >= 6) trg.beforeStart = false;
             return trg;
         }
 
         // Legacy: if trg is an array, convert to Series
         if (Array.isArray(trg)) {
             trg[trg.length - 1] = value;
-            return new Series(trg);
+            return this.typedSeries(trg, value);
         }
 
         // Default: create new Series
-        return new Series([value]);
+        return this.typedSeries([value], value);
+    }
+
+    /** A Series over `data`; a Pine v6 bool series reads `false` before its first bar. */
+    private typedSeries(data: any[], value: any, offset: number = 0): Series {
+        const series = new Series(data, offset);
+        if (typeof value === 'boolean' && this.pineVersion >= 6) series.beforeStart = false;
+        return series;
     }
 
     /**
@@ -656,9 +770,10 @@ export class Context {
      * - Subsequent bars: maintains the previous value (state).
      * @param trg - The target variable
      * @param src - The source initializer value
+     * @param varip - true for a `varip` declaration (exempt from the per-bar rollback)
      * @returns Series object
      */
-    initVar(trg, src: any): Series {
+    initVar(trg, src: any, varip: boolean = false): Series {
         // If target exists (subsequent bars), return it as is.
         // PineTS automatically shifts context variables by copying the last value,
         // so the previous value is already carried over to the current slot.
@@ -699,7 +814,9 @@ export class Context {
             value = this.precision(src);
         }
 
-        return new Series([value]);
+        const series = this.typedSeries([value], value);
+        if (varip) series.varip = true;
+        return series;
     }
 
     /**
@@ -712,8 +829,12 @@ export class Context {
     private static readonly PRECISION_EPSILON = 10 ** 10; // Cache default epsilon
 
     precision(value: number, decimals: number = 10) {
+        if (typeof value !== 'number') return value;
         const epsilon = decimals === 10 ? Context.PRECISION_EPSILON : 10 ** decimals;
-        return typeof value === 'number' ? Math.round(value * epsilon) / epsilon : value;
+        // From 2^53 / epsilon on, `value * epsilon` is inexact and the round trip moves the value
+        // (2136215970 -> 2136215969.9999998); such a double has no 10th decimal left to round.
+        if (!(Math.abs(value) * epsilon < 2 ** 53)) return value;
+        return Math.round(value * epsilon) / epsilon;
         //if (typeof n !== 'number' || isNaN(n)) return n;
         //return Number(n.toFixed(decimals));
     }
@@ -726,14 +847,19 @@ export class Context {
      * @returns the current value of the param
      */
     param(source, index, name?: string) {
-        if (typeof source === 'string') return source;
+        // A named param records a history series: `str.tostring(close)[1]` is the previous bar's string.
+        if (typeof source === 'string' && name === undefined) return source;
         if (source instanceof Series) {
             if (index) {
-                return new Series(source.data, source.offset + index);
+                const view = new Series(source.data, source.offset + index);
+                view.beforeStart = source.beforeStart;
+                return view;
             }
             return source;
         }
 
+        // Record the scalar a dual-use helper stands for, so `strategy.closedtrades[1]` has a history.
+        if (isScalarHelper(source)) source = source.__value;
         if (!Array.isArray(source) && typeof source === 'object') return source;
 
         if (!this.params[name]) this.params[name] = [];
@@ -745,9 +871,34 @@ export class Context {
             } else {
                 this.params[name][this.params[name].length - 1] = source;
             }
-            return new Series(this.params[name], index || 0);
+            return this.typedSeries(this.params[name], source, index || 0);
         }
     }
+
+    /**
+     * A function parameter whose history the body reads (`s[1]`), as its own series at the call site
+     * (`key`): one value per bar the function runs, so `s[1]` is the value of the previous call. A
+     * second call on the same bar (a loop, a live bar computed again) replaces that bar's value.
+     * Collections and objects keep their reference.
+     */
+    callParam(value: any, key: string) {
+        const v = value instanceof Series ? value.get(0) : value;
+        if (v !== null && typeof v === 'object') return value;
+        let state = this.callParams.get(key);
+        if (!state) {
+            state = { idx: -1, data: [] };
+            this.callParams.set(key, state);
+        }
+        if (this.idx !== state.idx) {
+            state.data.push(v);
+            state.idx = this.idx;
+        } else state.data[state.data.length - 1] = v;
+        const series = this.typedSeries(state.data, v);
+        if (value instanceof Series && value.beforeStart !== undefined) series.beforeStart = value.beforeStart;
+        return series;
+    }
+
+    private callParams = new Map<string, { idx: number; data: any[] }>();
 
     /**
      * Access a series value with Pine Script semantics (reverse order)
@@ -759,6 +910,7 @@ export class Context {
         // net — Pine offsets are integers; a fractional value indicates
         // int-division divergence). The Series path re-guards offset+index inside
         // Series.get; this covers the array/scalar paths below.
+        if (index == null || Number.isNaN(index)) index = 0;
         if (typeof index === 'number' && !Number.isInteger(index)) index = Math.trunc(index);
 
         if (source instanceof Series) {
@@ -813,12 +965,21 @@ export class Context {
      */
     iter(source: any): any {
         if (source == null) return [];
+        // A Pine array is only read here, by the `for … of` that consumes the result: iterate its
+        // store rather than the guard behind `.array`, whose Proxy slows every element read.
+        if (source instanceof PineArrayObject) return arrayStore(source);
         // PineArrayObject wraps the underlying JS array as `.array`
         if (Array.isArray(source.array)) return source.array;
         // PineMapObject wraps a JS Map as `.map` — iterating yields [key, value]
         // pairs (Pine's `for v in map` semantics).
         if (source.map instanceof Map) return source.map;
+        if (source instanceof PineMatrixObject) return this._matrixRows(source);
         return source;
+    }
+
+    /** A matrix iterates its rows, each a copy as returned by `matrix.row()`. */
+    private _matrixRows(m: PineMatrixObject): PineArrayObject[] {
+        return matrixStore(m).map((_, i) => m.row(i));
     }
 
     /**
@@ -830,8 +991,10 @@ export class Context {
      */
     entries(source: any): IterableIterator<[any, any]> {
         if (source == null) return [].entries();
+        if (source instanceof PineArrayObject) return arrayStore(source).entries();
         if (Array.isArray(source.array)) return source.array.entries();
         if (source.map instanceof Map) return source.map.entries();
+        if (source instanceof PineMatrixObject) return this._matrixRows(source).entries();
         if (Array.isArray(source)) return source.entries();
         // Map / Set / other iterables that already yield tuples
         if (typeof source.entries === 'function') return source.entries();
@@ -902,18 +1065,77 @@ export class Context {
     }
 
     /**
+     * Receiver of a drawing getter / setter call (`b.get_left()`, `t.box.set_right(x)`): the
+     * drawing itself, or for an na drawing a stand-in whose getters return na (`get_text` the
+     * na string) and whose setters do nothing, as on TradingView.
+     */
+    /**
+     * Halt the script with a loop-limit runtime error. The transpiler's loop
+     * guard calls this (`$.loopError(...)`) instead of `throw new Error(...)` so
+     * the fault is a `PineRuntimeError` — a host can tell a script-level loop-limit
+     * kill from a general engine error by `instanceof`, as the docs promise.
+     */
+    public loopError(message: string): never {
+        throw new PineRuntimeError(message);
+    }
+
+    /** Called by the final loop-instrumentation pass, including initializer IIFEs. */
+    public chargeLoopIteration(): void {
+        this.executionBudget.chargeLoopIteration();
+    }
+
+    public drawingOrNa(receiver: any) {
+        const isNa = receiver === null || receiver === undefined || (typeof receiver === 'number' && isNaN(receiver));
+        return isNa ? NA_DRAWING : receiver;
+    }
+
+    /**
      * Calls a function with a specific call ID context
      * @param fn - The function to call
      * @param id - The call ID to use
      * @param args - Arguments to pass to the function
      */
     public call(fn: Function, id: string, ...args: any[]) {
+        this.executionBudget.enterFunctionCall();
         this.pushId(id);
         try {
-            return fn(...args);
+            const result = fn(...args);
+            // Falling off the end of a Pine function (e.g. an `if` with no `else` whose
+            // test was false) yields `na`, not an absent value.
+            return result === undefined ? NaN : result;
         } finally {
             this.popId();
+            this.executionBudget.leaveFunctionCall();
         }
+    }
+
+    /**
+     * `receiver.name(args)` where a user `method` of that name may or may not apply, decided from
+     * the receiver's runtime type (see `receiverMatchesMethod`). No match runs the built-in member
+     * instead; calling any method on `na` is a no-op, like everywhere else in Pine.
+     * @param name - the Pine method name
+     * @param id - the call ID for the user method's local context
+     * @param candidates - `[userFunction, udtName | null]` per overload, in declaration order
+     * @param receiver - the receiver, wrapped like any user-function argument
+     */
+    public callMethod(name: string, id: string, candidates: any[][], receiver: any, ...args: any[]) {
+        const unwrap = (v: any) => (v instanceof Series ? v.get(0) : v);
+        const recv = unwrap(receiver);
+        if (recv === null || recv === undefined || (typeof recv === 'number' && Number.isNaN(recv))) return undefined;
+
+        for (const [fn, factory] of candidates) {
+            if (receiverMatchesMethod(fn, factory, recv)) return this.call(fn, id, receiver, ...args);
+        }
+
+        // Fall back to a built-in object method, but only one Pine actually
+        // exposes. `name` is the method name from the script; looking it up
+        // directly on the receiver would also reach native JavaScript members
+        // (`"abc".length`, `arr.constructor`, `fn.apply`), which TradingView has
+        // no notion of — a parity break and a route off the Pine object graph.
+        // Restrict the lookup to the Pine built-in method vocabulary.
+        if (!BUILTIN_METHOD_NAMES.has(name)) return undefined;
+        const member = recv[name];
+        return typeof member === 'function' ? member.apply(recv, args.map(unwrap)) : undefined;
     }
 
     //#endregion

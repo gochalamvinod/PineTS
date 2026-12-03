@@ -14,7 +14,36 @@ import {
     transformIfStatement,
     transformFunctionDeclaration,
     createLoopGuardNodes,
+    instrumentLoopBudget,
+    transformSwitchDiscriminant,
 } from './StatementTransformer';
+
+/**
+ * Post-pass: `var x = <loop, if or switch used as a value>` compiles to `$.initVar(x, (() => {...})())`.
+ * TradingView evaluates a `var` initializer on the first bar only, so the function itself is passed and
+ * `initVar` calls it on that bar; otherwise its side effects (`array.push`, `ta.*` state) ran on every bar.
+ * An async function (awaiting `request.*`) is left alone: as a thunk it would hand `initVar` a Promise.
+ */
+export function deferVarInitializerFunctions(ast: any): void {
+    const baseVisitor = { ...walk.base, LineComment: () => {} };
+    walk.simple(
+        ast,
+        {
+            CallExpression(node: any) {
+                const callee = node.callee;
+                if (callee?.type !== 'MemberExpression' || callee.object?.type !== 'Identifier' || callee.object.name !== '$') return;
+                if (callee.property?.name !== 'initVar') return;
+                const init = node.arguments[1];
+                if (init?.type !== 'CallExpression' || init.arguments.length !== 0) return;
+                const fn = init.callee;
+                if (fn?.type !== 'ArrowFunctionExpression' && fn?.type !== 'FunctionExpression') return;
+                if (fn.async || fn.params.length) return;
+                node.arguments[1] = fn;
+            },
+        },
+        baseVisitor
+    );
+}
 
 /**
  * Post-pass: propagate async/await through user-defined function call chains.
@@ -158,6 +187,10 @@ export function propagateAsyncAwait(ast: any): void {
             }
         }
     }
+
+    // This is the last AST transformation before code generation. Charge and
+    // verify every emitted loop here, including those inside initializer IIFEs.
+    instrumentLoopBudget(ast);
 }
 
 // Pine comparison operators → na-aware runtime helpers. Includes the
@@ -178,7 +211,8 @@ const COMPARISON_METHODS: Record<string, string> = {
 const RELATIONAL_OPERATORS = new Set(['<', '<=', '>', '>=']);
 
 // Loop-control comparisons whose operands are integer counters (never `na`):
-// the `test`/`update` of for/while/do-while headers, and the generated loop
+// the `test`/`update` of for/while/do-while headers, a range loop's direction,
+// and the generated loop
 // guard (flagged `_skipCompare`). Routing these through the helpers would add
 // a per-iteration call for no benefit, so relational ops here stay native.
 // `==`/`!=` still transform everywhere (unchanged from prior behavior).
@@ -192,6 +226,10 @@ function isLoopControlRelational(node: any, ancestors: any[]): boolean {
         const anc = ancestors[k];
         const child = ancestors[k + 1];
         if (anc.type === 'ForStatement' && (child === anc.test || child === anc.update)) return true;
+        // The direction a range loop fixes at entry: `let i = start, __for_up0 = i <= end`.
+        if (anc.type === 'ForStatement' && child === anc.init) {
+            if (ancestors.slice(k + 1).some((a) => a.type === 'VariableDeclarator' && /^__for_up\d+$/.test(a.id?.name))) return true;
+        }
         if ((anc.type === 'WhileStatement' || anc.type === 'DoWhileStatement') && child === anc.test) return true;
     }
     return false;
@@ -215,6 +253,77 @@ export function transformEqualityChecks(ast: any): void {
                 if (RELATIONAL_OPERATORS.has(node.operator) && isLoopControlRelational(node, ancestors)) return;
                 const callExpr = ASTFactory.createMathCompareCall(method, node.left, node.right);
                 callExpr._transformed = true;
+                Object.assign(node, callExpr);
+            },
+        },
+        baseVisitor
+    );
+}
+
+// Pine v5 `and` / `or` inside a lazy operand (tagged `_strictLogical` by
+// LazyOperandPass) → `$.pine.math.__and(l, r)` / `__or(l, r)`. A call evaluates
+// both arguments, so the right operand is not short-circuited away as native
+// `&&` / `||` would, while the whole expression still only runs when the
+// enclosing `?:` branch is taken. Must run after the transformation pass so
+// the operands are already lowered.
+const STRICT_LOGICAL_METHODS: Record<string, string> = {
+    '&&': '__and',
+    '||': '__or',
+};
+
+export function transformStrictLogicalOperators(ast: any): void {
+    const baseVisitor = { ...walk.base, LineComment: () => {} };
+    walk.simple(
+        ast,
+        {
+            LogicalExpression(node: any) {
+                if (!node._strictLogical) return;
+                const method = STRICT_LOGICAL_METHODS[node.operator];
+                if (!method) return;
+                const callExpr = ASTFactory.createMathCompareCall(method, node.left, node.right);
+                callExpr._transformed = true;
+                Object.assign(node, callExpr);
+                delete node.operator;
+                delete node.left;
+                delete node.right;
+            },
+        },
+        baseVisitor
+    );
+}
+
+// Pine's `display.*` values form a SET type: `+` is a union and `-` a difference
+// (`display.all - display.price_scale`). The runtime keeps them as member-name strings,
+// so native `-` would yield NaN and `+` a raw concatenation; route both to the set
+// operators on the `display` namespace instead.
+const DISPLAY_SET_METHODS: Record<string, string> = {
+    '+': '__union',
+    '-': '__minus',
+};
+
+/** `display.<member>` (the namespace is context-bound and never renamed), or a set-operator
+ *  call this pass already produced — so chained arithmetic (`a - b - c`) stays typed. */
+function isDisplayOperand(node: any): boolean {
+    if (node?.type === 'MemberExpression' && !node.computed && node.object?.type === 'Identifier' && node.object.name === 'display') return true;
+    return node?.type === 'CallExpression' && node._displaySetOp === true;
+}
+
+export function transformDisplayArithmetic(ast: any): void {
+    const baseVisitor = { ...walk.base, LineComment: () => {} };
+    // acorn-walk visits children before the node itself, so an inner `display.a - display.b`
+    // is rewritten (and flagged) before the outer expression that uses it is examined.
+    walk.simple(
+        ast,
+        {
+            BinaryExpression(node: any) {
+                const method = DISPLAY_SET_METHODS[node.operator];
+                if (!method) return;
+                // One display operand is enough: the other is a variable holding a display
+                // (`d - display.pane`) — a plain number/string there is not valid Pine anyway.
+                if (!isDisplayOperand(node.left) && !isDisplayOperand(node.right)) return;
+                const fn = ASTFactory.createMemberExpression(ASTFactory.createIdentifier('display'), ASTFactory.createIdentifier(method), false);
+                const callExpr = ASTFactory.createCallExpression(fn, [node.left, node.right]);
+                callExpr._displaySetOp = true;
                 Object.assign(node, callExpr);
             },
         },
@@ -409,7 +518,11 @@ export function runTransformationPass(
             }
 
             // Prepend guard check as the first statement in the loop body
-            if (node.body && node.body.type === 'BlockStatement') {
+            // (wrapping a braceless body first — PineTS-syntax only).
+            if (node.body) {
+                if (node.body.type !== 'BlockStatement') {
+                    node.body = { type: 'BlockStatement', body: [node.body] };
+                }
                 node.body.body.unshift(forOfGuard.guardCheck);
             }
 
@@ -441,9 +554,33 @@ export function runTransformationPass(
             } else if (node.right) {
                 c(node.right, state);
             }
+            // Inject loop guard (for-in is reachable only via PineTS-syntax input;
+            // native Pine `for…in` is emitted as a for-of). Without it an
+            // unbounded for-in could ignore setMaxLoops and hang the runtime.
+            const forInGuard = createLoopGuardNodes(state.getNextLoopGuardName());
+            state.addHoistedStatement(forInGuard.counterDecl);
             // Traverse the body
             if (node.body) {
                 c(node.body, state);
+                if (node.body.type !== 'BlockStatement') {
+                    node.body = { type: 'BlockStatement', body: [node.body] };
+                }
+                node.body.body.unshift(forInGuard.guardCheck);
+            }
+        },
+        DoWhileStatement(node: any, state: ScopeManager, c: any) {
+            // do…while is reachable only via PineTS-syntax input (native Pine has
+            // no do…while). Guard it so an unbounded do…while honors setMaxLoops
+            // instead of hanging the runtime.
+            const doGuard = createLoopGuardNodes(state.getNextLoopGuardName());
+            state.addHoistedStatement(doGuard.counterDecl);
+            if (node.test) c(node.test, state);
+            if (node.body) {
+                c(node.body, state);
+                if (node.body.type !== 'BlockStatement') {
+                    node.body = { type: 'BlockStatement', body: [node.body] };
+                }
+                node.body.body.unshift(doGuard.guardCheck);
             }
         },
         MemberExpression(node: any, state: ScopeManager, c: any) {
@@ -465,21 +602,30 @@ export function runTransformationPass(
         },
         AssignmentExpression(node: any, state: ScopeManager, c: any) {
             transformAssignmentExpression(node, state);
-            // After compound assignment transformation, the node becomes $.set(target, rhs).
-            // Traverse any IIFEs in the RHS to transform identifiers inside them
-            // (e.g., switch-expression IIFEs in compound assignments like disp /= switch i {...}).
-            if (node.type === 'CallExpression' && node.arguments) {
-                const traverseForIIFEs = (n: any): void => {
-                    if (!n) return;
-                    if (n.type === 'CallExpression' && n.callee &&
-                        (n.callee.type === 'ArrowFunctionExpression' || n.callee.type === 'FunctionExpression')) {
-                        c(n.callee, state);
-                    }
-                    if (n.type === 'BinaryExpression') {
-                        traverseForIIFEs(n.left);
-                        traverseForIIFEs(n.right);
-                    }
-                };
+            // Traverse any IIFEs in the RHS to transform identifiers inside them.
+            // Compound assignments (x /= ...) were rewritten to a `$.set(...)`
+            // CallExpression — walk its arguments. A plain `=` assignment keeps
+            // its AssignmentExpression type — walk node.right. Without the
+            // second shape, a UDT variable referenced inside a switch-expression
+            // IIFE assigned with `:=` (`t.label := switch ... => t.x ...`) keeps
+            // its bare Pine name in the branch bodies and throws
+            // `ReferenceError: <name> is not defined` at runtime.
+            const traverseForIIFEs = (n: any): void => {
+                if (!n) return;
+                if (n.type === 'CallExpression' && n.callee && !n._iifeTransformed &&
+                    (n.callee.type === 'ArrowFunctionExpression' || n.callee.type === 'FunctionExpression')) {
+                    c(n.callee, state);
+                }
+                if (n.type === 'BinaryExpression' || n.type === 'LogicalExpression' || n.type === 'ConditionalExpression') {
+                    traverseForIIFEs(n.left);
+                    traverseForIIFEs(n.right);
+                    traverseForIIFEs(n.consequent);
+                    traverseForIIFEs(n.alternate);
+                }
+            };
+            if (node.type === 'AssignmentExpression') {
+                traverseForIIFEs(node.right);
+            } else if (node.type === 'CallExpression' && node.arguments) {
                 node.arguments.forEach((arg: any) => traverseForIIFEs(arg));
             }
         },
@@ -497,7 +643,7 @@ export function runTransformationPass(
         },
         SwitchStatement(node: any, state: ScopeManager, c: any) {
             node.discriminant.parent = node;
-            c(node.discriminant, state);
+            transformSwitchDiscriminant(node, state);
             node.cases.forEach((caseNode: any) => {
                 caseNode.parent = node;
                 c(caseNode, state);
@@ -545,4 +691,5 @@ export function runTransformationPass(
             }
         },
     });
+
 }

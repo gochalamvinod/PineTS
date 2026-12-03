@@ -4,6 +4,7 @@
 import { Order } from '../types';
 import { Series } from '../../../Series';
 import { parseArgsForPineParams } from '../../utils';
+import { argValue, whenBlocks } from '../utils';
 
 /**
  * Close ALL open positions at market, regardless of which entry opened them.
@@ -25,6 +26,7 @@ export function close_all(context: any) {
             throw new Error('strategy.close_all() called before strategy() declaration');
         }
         const parsed = parseArgsForPineParams<any>(args, CLOSE_ALL_SIGNATURES, CLOSE_ALL_ARGS_TYPES);
+        if (whenBlocks(parsed)) return;
 
         // TV semantic: strategy.close_all() called with no open positions is
         // a no-op. Without this guard, the queued order survives to the next
@@ -69,7 +71,8 @@ export function close_all(context: any) {
         // catching the freshly-opened reversal trade. Matches TV's binding
         // of strategy.close_all() to the position at call time.
         const order: Order = {
-            id: 'close_all',
+            // TradingView's generated exit id (strategy.closedtrades.exit_id)
+            id: 'Close position order',
             direction: 0, // resolved at fill time
             qty: 0, // resolved at fill time (sum of |all open trades|)
             type: 'market',
@@ -78,10 +81,10 @@ export function close_all(context: any) {
             status: 'pending',
             category: 'exit',
             from_entry: '', // empty == match-all (within the snapshot)
-            comment: parsed.comment,
-            alert_message: parsed.alert_message,
-            immediately: parsed.immediately === true,
-            disable_alert: parsed.disable_alert,
+            comment: argValue(parsed.comment),
+            alert_message: argValue(parsed.alert_message),
+            immediately: argValue(parsed.immediately) === true,
+            disable_alert: argValue(parsed.disable_alert),
             _intended_trade_ids: context.strategy.opentrades.map((t: any) => t.id),
         };
         context.strategy.pending_orders.push(order);

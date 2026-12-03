@@ -52,30 +52,69 @@ import ScopeManager from './analysis/ScopeManager';
 import { injectImplicitImports } from './transformers/InjectionTransformer';
 import { normalizeNativeImports } from './transformers/NormalizationTransformer';
 import { wrapInContextFunction } from './transformers/WrapperTransformer';
-import { transformNestedArrowFunctions, preProcessContextBoundVars, preProcessUdtRegistry, runAnalysisPass } from './analysis/AnalysisPass';
+import { transformNestedArrowFunctions, renameParamsShadowingFunctions, preProcessContextBoundVars, preProcessUdtRegistry, runAnalysisPass } from './analysis/AnalysisPass';
 import { runTypeInferencePass } from './analysis/TypeInferencePass';
-import { runTransformationPass, transformEqualityChecks, propagateAsyncAwait } from './transformers/MainTransformer';
+import { markLazyOperands } from './analysis/LazyOperandPass';
+import {
+    runTransformationPass,
+    transformEqualityChecks,
+    transformStrictLogicalOperators,
+    transformDisplayArithmetic,
+    propagateAsyncAwait,
+    deferVarInitializerFunctions,
+} from './transformers/MainTransformer';
 import { extractPineScriptVersion, pineToJS } from './pineToJS/pineToJS.index';
+import { extractStrategyAlertMessage } from './pineToJS/version';
 import { buildLtfSlices } from './slicing/buildLtfSlices';
+import { compilePineArtifact, compileTrustedJavaScript } from './analysis/VerifiedArtifact';
+import type { SourceMode } from '../security/SourceMode';
+import { assertCompilerSourceBudget, assertCompilerLibrariesBudget, assertGeneratedCodeBudget, assertCompilerAstBudget, assertCompilerElapsed } from './analysis/CompilerBudget';
 
 /**
  * Resolve the input into PineTS code plus the Pine Script version it came from.
  * `version` is null for PineTS-syntax / function input (no //@version marker):
  * such code is JavaScript-like and follows JS semantics, not a Pine version.
  */
-function getPineTSFromSource(source: string | Function): { code: string; version: number | null } {
+function getPineTSFromSource(
+    source: string | Function,
+    opts: { pineOnly?: boolean; sourceMode?: SourceMode; libraries?: Record<string, string> } = {}
+): { code: string; version: number | null } {
+    assertCompilerLibrariesBudget(opts.libraries);
     if (typeof source === 'function') {
-        return { code: source.toString(), version: null };
+        if (opts.pineOnly || opts.sourceMode !== 'trustedJavaScript') {
+            throw new Error('Native Pine source required: JavaScript functions require sourceMode: "trustedJavaScript".');
+        }
+        const code = source.toString();
+        assertCompilerSourceBudget(code);
+        return { code, version: null };
     } else {
+        assertCompilerSourceBudget(source);
         const pineScriptVersion = extractPineScriptVersion(source);
         if (pineScriptVersion === null) {
+            // No `//@version` marker: the source is treated as PineTS syntax,
+            // which is JavaScript and runs as-is in the host realm. When
+            // `pineOnly` is set (untrusted third-party scripts), reject it —
+            // only Pine Script with a version marker, which goes through the
+            // closed-world verifier below, is accepted.
+            if (opts.pineOnly || opts.sourceMode !== 'trustedJavaScript') {
+                throw new Error(
+                    'Pine Script version marker required: markerless JavaScript requires sourceMode: "trustedJavaScript".'
+                );
+            }
             //assume it's PineTS syntax ==> use it as is
             return { code: source, version: null };
         }
         if (pineScriptVersion >= 5) {
             //assume it's Pine Script syntax ==> use pineToJS to transpile it
-            const pineToJSResult = pineToJS(source);
+            const pineToJSResult = pineToJS(source, { libraries: opts.libraries });
             if (pineToJSResult.success) {
+                const unresolved = pineToJSResult.unresolvedImports ?? [];
+                if (unresolved.length > 0) {
+                    throw new Error(
+                        `Unresolved Pine Script import${unresolved.length > 1 ? 's' : ''}: ${unresolved.map((s) => `"${s.path}"`).join(', ')}. ` +
+                            `Provide the library source with an import resolver (pineTS.setImportResolver) or the "libraries" transpile option.`
+                    );
+                }
                 return { code: pineToJSResult.code, version: pineScriptVersion };
             } else {
                 throw new Error(`Failed to transpile Pine Script version ${pineScriptVersion}: ${pineToJSResult.error}`);
@@ -86,15 +125,39 @@ function getPineTSFromSource(source: string | Function): { code: string; version
     }
 }
 
-export function transpile(source: string | Function, options: { debug: boolean; ln?: boolean } = { debug: false, ln: false }): Function {
+/**
+ * `libraries` maps the import paths (`user/library/version`) of the libraries a
+ * Pine Script source imports, its libraries' own imports included, to their
+ * sources. See `resolveImports` to collect them with an import resolver.
+ */
+export function transpile(
+    source: string | Function,
+    options: { debug: boolean; ln?: boolean; verify?: boolean; pineOnly?: boolean; sourceMode?: SourceMode; libraries?: Record<string, string> } = { debug: false, ln: false }
+): Function {
     // Handle backward compatibility if a boolean is passed (though signature changed)
     if (typeof options === 'boolean') {
         options = { debug: options, ln: true };
     }
 
     const { debug } = options;
+    const compilationStartedAt = Date.now();
 
-    const { code: sourceCode, version: pineVersion } = getPineTSFromSource(source);
+    if (options.sourceMode !== undefined && options.sourceMode !== 'nativePine' && options.sourceMode !== 'trustedJavaScript') {
+        throw new TypeError('Unknown sourceMode');
+    }
+    if ((options.sourceMode === 'nativePine' || options.pineOnly) && options.verify === false) {
+        throw new Error('Native Pine mode cannot disable final artifact verification.');
+    }
+    const { code: sourceCode, version: pineVersion } = getPineTSFromSource(source, {
+        pineOnly: options.pineOnly,
+        sourceMode: options.sourceMode,
+        libraries: options.libraries,
+    });
+    assertCompilerElapsed(compilationStartedAt);
+    assertGeneratedCodeBudget(sourceCode);
+    if (pineVersion !== null && options.verify === false) {
+        throw new Error('Versioned Pine cannot disable final artifact verification.');
+    }
     let code = sourceCode;
 
     // Pre-process: Wrap in context function if not already wrapped
@@ -108,9 +171,14 @@ export function transpile(source: string | Function, options: { debug: boolean; 
         sourceType: 'module',
         locations: debug,
     });
+    assertCompilerAstBudget(ast);
+    assertCompilerElapsed(compilationStartedAt);
 
     // Pre-process: Transform all nested arrow functions
     transformNestedArrowFunctions(ast);
+
+    // Pre-process: a parameter named like a user function must not shadow the function
+    renameParamsShadowingFunctions(ast);
 
     // Pre-process: Normalize native imports (prevent renaming of standard symbols)
     normalizeNativeImports(ast);
@@ -143,9 +211,18 @@ export function transpile(source: string | Function, options: { debug: boolean; 
     // (see TradingView's v6 migration guide, "Fractional division of constants"),
     // and PineTS-syntax / function input (pineVersion === null) is JavaScript,
     // where `/` is always float division.
-    if (pineVersion !== null && pineVersion < 6) {
-        runTypeInferencePass(ast, scopeManager);
+    // The same pass types array.from() elements (int vs float) for every Pine version.
+    if (pineVersion !== null) {
+        runTypeInferencePass(ast, scopeManager, { intDivision: pineVersion < 6 });
     }
+
+    // Lazy operands: tag nodes inside `?:` branches (every version) and the
+    // right operand of `and`/`or` (Pine v6+, and JS `&&`/`||` for PineTS
+    // syntax) so the call transformer keeps their namespace calls inline
+    // instead of hoisting them into unconditional temps. Pine v5 evaluates
+    // `and`/`or` strictly (see TradingView's v6 migration guide, "Lazy
+    // evaluation of conditions"), so v5 keeps the eager right operand.
+    markLazyOperands(ast, { lazyLogical: pineVersion === null || pineVersion >= 6 });
 
     // Second pass: transform the code
     runTransformationPass(ast, scopeManager, originalParamName, options, sourceLines);
@@ -153,10 +230,21 @@ export function transpile(source: string | Function, options: { debug: boolean; 
     // Post-process: transform equality checks to math.__eq calls
     transformEqualityChecks(ast);
 
+    // Post-process: Pine v5 `and`/`or` inside a lazy `?:` branch → math.__and/__or
+    // so both operands are evaluated (v5 strictness) without hoisting them out
+    // of the branch.
+    transformStrictLogicalOperators(ast);
+
+    // Post-process: `+` / `-` between display constants → display.__union / display.__minus
+    transformDisplayArithmetic(ast);
+
     // Post-process: propagate async/await through user-defined function call chains
     // Functions containing await (e.g., from request.security) must be async,
     // and their callers (via $.call) must await them.
     propagateAsyncAwait(ast);
+    if (pineVersion !== null) deferVarInitializerFunctions(ast);
+    assertCompilerAstBudget(ast);
+    assertCompilerElapsed(compilationStartedAt);
 
     // Post-process: inject __maxLoops local variable at the top of the function body.
     // This caches $.__maxLoops (from Context) in a local variable so loop guards
@@ -188,8 +276,7 @@ export function transpile(source: string | Function, options: { debug: boolean; 
     }
 
     // Generate final code
-    // astring exports baseGenerator (camelCase) in this version/build
-    const baseGenerator = astring.baseGenerator || astring.GENERATOR || ((astring as any).default && (astring as any).default.BASE_GENERATOR);
+    const baseGenerator = astring.baseGenerator;
 
     const customGenerator = Object.assign({}, baseGenerator, {
         LineComment(node: any, state: any) {
@@ -201,6 +288,14 @@ export function transpile(source: string | Function, options: { debug: boolean; 
         generator: customGenerator,
         comments: debug,
     });
+    assertGeneratedCodeBudget(transformedCode);
+    assertCompilerElapsed(compilationStartedAt);
+
+    // Every final Pine artifact is parsed and verified at its compilation
+    // boundary. The trusted compatibility path is deliberately separate.
+    const compileFinal = pineVersion !== null
+        ? compilePineArtifact
+        : compileTrustedJavaScript;
 
     // Slice every `request.security_lower_tf` call site. Each slice is a
     // pre-built async Function whose body is the user-script prefix up
@@ -213,11 +308,18 @@ export function transpile(source: string | Function, options: { debug: boolean; 
     // tooling that needs to exercise the legacy full-script slow path,
     // e.g. correctness comparisons).
     const slicingDisabled = (typeof process !== 'undefined') && process?.env?.PINETS_DISABLE_LTF_SLICING === '1';
-    const slices = slicingDisabled ? {} : buildLtfSlices(ast);
+    const slices = slicingDisabled ? {} : buildLtfSlices(ast, compileFinal);
 
-    const _wraperFunction = new Function('', `var _r = ${transformedCode}\n; return _r;`);
-    const mainFn = _wraperFunction(this);
+    const mainFn = compileFinal(transformedCode);
+    (mainFn as any)._pineVersion = pineVersion;
+    (mainFn as any)._sourceMode = pineVersion === null ? 'trustedJavaScript' : 'nativePine';
+    const strategyAlertMessage = pineVersion !== null && typeof source === 'string' ? extractStrategyAlertMessage(source) : null;
+    if (strategyAlertMessage !== null) (mainFn as any)._strategyAlertMessage = strategyAlertMessage;
     if (slices && Object.keys(slices).length > 0) {
+        for (const slice of Object.values(slices)) {
+            (slice as any)._pineVersion = pineVersion;
+            (slice as any)._sourceMode = (mainFn as any)._sourceMode;
+        }
         (mainFn as any)._ltfSlices = slices;
     }
     return mainFn;

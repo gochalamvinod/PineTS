@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { LineObject } from '../line/LineObject';
+import { spreadNamedArgs } from '../namedArgs';
 
 let _linefillIdCounter = 0;
 
@@ -14,6 +15,7 @@ export class LinefillObject {
     public line2: LineObject;
     public color: string;
     public _deleted: boolean;
+    public _helper: any = null;
     /** Bar index at which this object was created (for streaming rollback) */
     public _createdAtBar: number = -1;
 
@@ -36,7 +38,8 @@ export class LinefillObject {
         return this.line2;
     }
 
-    set_color(color: any): void {
+    set_color(...args: any[]): void {
+        let [color] = spreadNamedArgs(args, ['color']);
         if (!this._deleted) {
             // Resolve Series/thunks — instance methods receive raw transpiler
             // values that may still be wrapped (unlike LinefillHelper.set_color
@@ -50,7 +53,8 @@ export class LinefillObject {
     }
 
     delete(): void {
-        this._deleted = true;
+        if (this._helper) this._helper.delete(this);
+        else this._deleted = true;
     }
 
     toPlotData(): any {

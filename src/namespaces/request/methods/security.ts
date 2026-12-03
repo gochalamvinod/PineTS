@@ -2,11 +2,14 @@
 
 import { PineTS } from '../../../PineTS.class';
 import { Series } from '../../../Series';
-import { splitTickerModifier, withTickerModifier } from '../../../tickerModifier';
-import { TIMEFRAMES, normalizeTimeframe } from '../utils/TIMEFRAMES';
+import { plainTickerId, splitTickerModifier, withTickerModifier } from '../../../tickerModifier';
+import { formatTimeframe, parseTimeframe, timeframeSeconds } from '../../../timeframe';
 import { findSecContextIdx } from '../utils/findSecContextIdx';
 import { findLTFContextIdx } from '../utils/findLTFContextIdx';
+import { runSecondary } from '../utils/runSecondary';
 import { parseArgsForPineParams } from '../../utils';
+import { trackRequestContext, MAX_CALC_BARS } from '../../limits';
+import { PineRuntimeError } from '../../../errors/PineRuntimeError';
 
 // Pine signature (v5/v6):
 //   request.security(symbol, timeframe, expression, gaps, lookahead, ignore_invalid_symbol, currency, calc_bars_count)
@@ -139,7 +142,9 @@ export function security(context: any) {
         const chartModifier = ctxParts.modifier === 'standard' ? null : ctxParts.modifier;
         // Empty string "" means "use chart's symbol" (Pine Script spec) — i.e. the chart's own
         // ticker, modifier included.
-        const resolvedSymbol = rawSymbol === '' ? context.tickerId : rawSymbol;
+        // An encoded tickerid (ticker.new / ticker.modify with a session or adjustment) is requested
+        // as its symbol.
+        const resolvedSymbol = plainTickerId(rawSymbol === '' ? context.tickerId : rawSymbol);
         const _symbol = typeof resolvedSymbol === 'string' && resolvedSymbol.includes(':') ? resolvedSymbol.split(':')[1] : resolvedSymbol;
         const rawTimeframe = timeframeSlot instanceof Series ? timeframeSlot.get(0) : timeframeSlot;
         // Empty string "" means "use chart's timeframe" (Pine Script spec)
@@ -155,12 +160,13 @@ export function security(context: any) {
         // Convert to boolean for correct behavior in findLTFContextIdx/findSecContextIdx
         const _gaps = _gapsRaw === true || _gapsRaw === 'gaps_on';
         const _lookahead = _lookaheadRaw === true || _lookaheadRaw === 'lookahead_on';
+        const _ignore_invalid_symbol = resolveSlotValue(parsed.ignore_invalid_symbol) === true;
         // calc_bars_count gives the secondary the requested historical depth at the
         // security TF — important when chart TF is much smaller than security TF
         // (e.g. 15m chart, daily security where 500 chart bars cover only ~5 daily bars).
         const _calc_bars_count = (() => {
             const v = resolveSlotValue(parsed.calc_bars_count);
-            return typeof v === 'number' && v > 0 ? v : undefined;
+            return typeof v === 'number' && v > 0 ? Math.min(v, MAX_CALC_BARS) : undefined;
         })();
 
         // CRITICAL: Prevent infinite recursion in secondary contexts
@@ -171,12 +177,14 @@ export function security(context: any) {
             return Array.isArray(resolved) ? [resolved] : resolved;
         }
 
-        const ctxTimeframeIdx = TIMEFRAMES.indexOf(normalizeTimeframe(context.timeframe));
-        const reqTimeframeIdx = TIMEFRAMES.indexOf(normalizeTimeframe(_timeframe));
+        const ctxTimeframe = parseTimeframe(context.timeframe);
+        const reqTimeframe = parseTimeframe(_timeframe);
 
-        if (ctxTimeframeIdx == -1 || reqTimeframeIdx == -1) {
-            throw new Error('Invalid timeframe');
+        if (!ctxTimeframe || !reqTimeframe) {
+            throw new Error(`Invalid value of the 'timeframe' argument ('${reqTimeframe ? context.timeframe : _timeframe}') in the 'security' function.`);
         }
+        const ctxSeconds = timeframeSeconds(ctxTimeframe);
+        const reqSeconds = timeframeSeconds(reqTimeframe);
 
         // Same-timeframe shortcut is only valid when the requested symbol is the
         // chart's symbol — at that point the secondary would just re-evaluate the
@@ -192,14 +200,16 @@ export function security(context: any) {
         const reqModifier = reqParts.modifier === 'standard' ? null : reqParts.modifier; // ";standard" ≡ no modifier
         const isSameSymbol = !_symbol || _symbol === '' || (reqParts.symbol === ctxParts.symbol && reqModifier === chartModifier);
 
-        if (ctxTimeframeIdx === reqTimeframeIdx && isSameSymbol) {
+        // Same length is not enough: "7D" bars follow the yearly day grid, "W" bars start on Mondays.
+        const isSameTimeframe = formatTimeframe(ctxTimeframe) === formatTimeframe(reqTimeframe);
+        if (isSameTimeframe && isSameSymbol) {
             // Resolve any helper objects (TimeComponentHelper, NAHelper, Series, etc.)
             // in the expression that haven't been extracted to their primitive values yet.
             const resolved = resolveExprValue(_expression);
             return Array.isArray(resolved) ? [resolved] : resolved;
         }
 
-        const isLTF = ctxTimeframeIdx > reqTimeframeIdx;
+        const isLTF = ctxSeconds > reqSeconds;
 
         const myOpenTime = Series.from(context.data.openTime).get(0);
         const myCloseTime = Series.from(context.data.closeTime).get(0);
@@ -218,6 +228,9 @@ export function security(context: any) {
 
         if (context.cache[cacheKey]) {
             const cached = context.cache[cacheKey];
+            // The requested series failed to load and the call ignores invalid
+            // symbols: na on every bar (warned once, when it failed).
+            if (cached.failed) return NaN;
 
             // Refresh secondary context when main context's data has changed (streaming mode)
             if (context.dataVersion > cached.dataVersion) {
@@ -268,8 +281,9 @@ export function security(context: any) {
             return Array.isArray(value) ? [value] : value;
         }
 
-        // Buffer to extend date range and ensure bar boundaries are covered
-        const buffer = 1000 * 60 * 60 * 24 * 30; // 30 days buffer (generous)
+        // Buffer to extend date range and ensure bar boundaries are covered: 30 days, or two
+        // bars of the requested timeframe so lookahead_off has a completed bar at the start.
+        const buffer = Math.max(1000 * 60 * 60 * 24 * 30, 2 * reqSeconds * 1000);
 
         // Determine start date for secondary context.
         // Use context.sDate if available, otherwise derive from the earliest bar's
@@ -304,27 +318,36 @@ export function security(context: any) {
             : 0;
         const secEDate = lastBarCloseTime || context.eDate || Date.now();
 
+        // Count this new secondary context against the per-run request budget
+        // (one provider fetch on the host's API key); stops an uncapped fan-out,
+        // e.g. a per-bar-varying symbol, from draining the host's provider quota.
+        trackRequestContext(context, 'request.security');
+
         // Pass calc_bars_count as `periods` so the secondary fetches that many bars
         // ending at secEDate — gives the script the historical depth it asked for.
-        const pineTS = new PineTS(context.source, _symbol, _timeframe, _calc_bars_count, adjustedSDate, secEDate);
+        const pineTS = new PineTS(context.source, _symbol, _timeframe, _calc_bars_count, adjustedSDate, secEDate,
+            { executionBudget: context.executionBudget });
 
         // Mark as secondary context to prevent infinite recursion
-        pineTS.markAsSecondary();
+        pineTS.markAsSecondary(context);
 
-        // Truncated-slice slow path (Phase 4): when the transpiler emitted
-        // a slice for THIS call's expression name, the secondary runs the
-        // prefix-of-statements ending at the call instead of the full
-        // user script. Slice keys are the bare static `pN`; for fn-nested
-        // calls the runtime `_expression_name` is the path-prefixed form
-        // `${$$.id}pN` (commit 812eb2d) — strip the prefix before lookup.
-        // Falls back to running the FULL user script when no slice is
-        // available.
-        const exprNameStr = typeof _expression_name === 'string' ? _expression_name : '';
-        const sliceKey = exprNameStr.match(/p\d+$/)?.[0] ?? exprNameStr;
-        const slice = (context as any)._ltfTruncatedBodies?.[sliceKey];
-        const secContext = slice
-            ? await pineTS.runPretranspiled(slice)
-            : await pineTS.run(context.pineTSCode);
+        let secContext: any;
+        try {
+            // The call site's truncated slice (Phase 4), else the whole
+            // script — see runSecondary.
+            secContext = await runSecondary(context, pineTS, _expression_name);
+        } catch (error) {
+            // `ignore_invalid_symbol` only changes symbol-lookup failures;
+            // resource/cancellation/runtime-policy failures must halt the run.
+            if (error instanceof PineRuntimeError) throw error;
+            // The data source couldn't provide the requested series. As on
+            // TradingView the script stops with the error, unless the call
+            // passes ignore_invalid_symbol = true: then the series is na.
+            if (!_ignore_invalid_symbol) throw error;
+            context.cache[cacheKey] = { failed: true };
+            context.warn(`request.security(${_symbol}, ${_timeframe}) returns na: ${(error as any)?.message ?? error}`, 'request.security');
+            return NaN;
+        }
 
         context.cache[cacheKey] = { pineTS, context: secContext, dataVersion: context.dataVersion };
 

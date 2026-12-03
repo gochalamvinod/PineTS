@@ -47,7 +47,7 @@ async function generateIndex() {
         const objectMethodDefs = objectMethods
             .map((m) => {
                 return `    ${m.classProp}(...args: any[]) {
-        return this._${m.classProp}(this, ...args);
+        return this._${m.classProp}(this, ...spreadNamedArgs(args, MATRIX_PARAMS.${m.classProp}, 1));
     }`;
             })
             .join('\n\n');
@@ -57,9 +57,16 @@ async function generateIndex() {
 // Run: npm run generate:matrix-index
 
 ${objectImports}
+import { spreadNamedArgs } from '../namedArgs';
+import { MATRIX_PARAMS } from '../collectionParams';
+import { assertMatrixDimensions, chargeCollectionAllocation } from '../collectionCapacity';
+import { MATRIX_STORE, adoptMatrix, guardGrid } from './capacity';
 
 export class PineMatrixObject {
-    public matrix: any[][];
+    // The plain rows the built-ins read, under a symbol no script can name (see capacity.ts).
+    private [MATRIX_STORE]: any[][];
+    // The guard handed to outside code and to structural built-ins through \`matrix\`, built on first use.
+    private _matrix: any[][] | undefined;
 ${objectPrivateProps}
 
     constructor(
@@ -68,20 +75,31 @@ ${objectPrivateProps}
         initialValue: any = NaN,
         public context: any
     ) {
-        this.matrix = [];
+        const size = assertMatrixDimensions(rows, cols, 'matrix.new');
+        chargeCollectionAllocation(context, size, 'matrix.new');
+        const matrix: any[][] = [];
         if (rows > 0 && cols > 0) {
             for (let i = 0; i < rows; i++) {
-                this.matrix.push(Array(cols).fill(initialValue));
+                matrix.push(Array(cols).fill(initialValue));
             }
         }
+        this[MATRIX_STORE] = adoptMatrix(matrix, context, false);
+        this._matrix = undefined;
 ${objectInitProps}
     }
 
+    get matrix(): any[][] { return (this._matrix ??= guardGrid(this[MATRIX_STORE], this.context)); }
+    set matrix(value: any[][]) {
+        this[MATRIX_STORE] = adoptMatrix(value, this.context, true);
+        this._matrix = undefined;
+    }
+
     toString(): string {
+        const rows = this[MATRIX_STORE];
         let result = '';
-        for (let i = 0; i < this.matrix.length; i++) {
+        for (let i = 0; i < rows.length; i++) {
             result += result === '' ? '' : '\\n';
-            result += '[' + this.matrix[i].join(', ') + ']';
+            result += '[' + rows[i].join(', ') + ']';
         }
         return result;
     }
@@ -98,7 +116,7 @@ ${objectMethodDefs}
         const getterImports = getters.length > 0 ? getters.map((name) => `import { ${name} } from './getters/${name}';`).join('\n') : '';
 
         // Imports for index file
-        let indexImports = `export { PineMatrixObject } from './PineMatrixObject';\n\nimport { PineMatrixObject } from './PineMatrixObject';`;
+        let indexImports = `export { PineMatrixObject } from './PineMatrixObject';\n\nimport { PineMatrixObject } from './PineMatrixObject';\nimport { withNamedArgs } from '../namedArgs';\nimport { MATRIX_PARAMS } from '../collectionParams';`;
 
         // Import static method factories
         const staticMethodImports = methods
@@ -129,7 +147,7 @@ ${getters.map((g) => `      ${g}: ${g}`).join(',\n')}
                 if (staticMethods.includes(m.classProp)) {
                     return `    this.${m.classProp} = ${m.export}(context);`;
                 }
-                return `    this.${m.classProp} = (id: PineMatrixObject, ...args: any[]) => id.${m.classProp}(...args);`;
+                return `    this.${m.classProp} = withNamedArgs((id: PineMatrixObject, ...args: any[]) => id.${m.classProp}(...args), MATRIX_PARAMS.${m.classProp});`;
             })
             .join('\n');
 

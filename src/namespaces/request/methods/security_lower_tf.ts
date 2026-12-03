@@ -2,10 +2,14 @@
 
 import { PineTS } from '../../../PineTS.class';
 import { Series } from '../../../Series';
-import { TIMEFRAMES, normalizeTimeframe } from '../utils/TIMEFRAMES';
+import { formatTimeframe, parseTimeframe, timeframeSeconds } from '../../../timeframe';
+import { plainTickerId } from '../../../tickerModifier';
+import { runSecondary } from '../utils/runSecondary';
 import { PineArrayObject, PineArrayType } from '../../array/PineArrayObject';
 import { PineTypeObject } from '../../PineTypeObject';
 import { parseArgsForPineParams } from '../../utils';
+import { trackRequestContext, MAX_CALC_BARS } from '../../limits';
+import { PineRuntimeError } from '../../../errors/PineRuntimeError';
 
 // Pine signature (v5/v6):
 //   request.security_lower_tf(symbol, timeframe, expression, ignore_invalid_symbol, currency, ignore_invalid_timeframe, calc_bars_count)
@@ -220,8 +224,9 @@ async function buildFastBuiltinSecContext(
     // pagination semantics, syminfo). Wait for `ready()` and read the
     // populated arrays — never call `run()`, so no transpile, no
     // iteration, no shifts, no helpers.
-    const pineTS = new PineTS(context.source, _symbol, _timeframe, _calc_bars_count, effectiveSDate, secEDate);
-    pineTS.markAsSecondary();
+    const pineTS = new PineTS(context.source, _symbol, _timeframe, _calc_bars_count, effectiveSDate, secEDate,
+        { executionBudget: context.executionBudget });
+    pineTS.markAsSecondary(context);
     await pineTS.ready();
 
     // Use the openTime/closeTime arrays already prepared by the
@@ -291,7 +296,9 @@ export function security_lower_tf(context: any) {
         // ticker. THE CHART TYPE IS THE TICKER: on a non-standard chart it already carries the
         // ";heikinashi" modifier, which rides through to the data source (PineTS' own providers
         // strip it at their boundary).
-        const resolvedSymbol = rawSymbol === '' ? context.tickerId : rawSymbol;
+        // An encoded tickerid (ticker.new / ticker.modify with a session or adjustment) is requested
+        // as its symbol.
+        const resolvedSymbol = plainTickerId(rawSymbol === '' ? context.tickerId : rawSymbol);
         const _symbol = typeof resolvedSymbol === 'string' && resolvedSymbol.includes(':') ? resolvedSymbol.split(':')[1] : resolvedSymbol;
         const rawTimeframe = timeframeSlot instanceof Series ? timeframeSlot.get(0) : timeframeSlot;
         // Empty string "" means "use chart's timeframe" (Pine Script spec)
@@ -302,7 +309,7 @@ export function security_lower_tf(context: any) {
         const _ignore_invalid_timeframe = resolveSlotValue(parsed.ignore_invalid_timeframe);
         const _calc_bars_count = (() => {
             const v = resolveSlotValue(parsed.calc_bars_count);
-            return typeof v === 'number' && v > 0 ? v : undefined;
+            return typeof v === 'number' && v > 0 ? Math.min(v, MAX_CALC_BARS) : undefined;
         })();
 
         // CRITICAL: Prevent infinite recursion in secondary contexts
@@ -318,20 +325,22 @@ export function security_lower_tf(context: any) {
             }
         }
 
-        const ctxTimeframeIdx = TIMEFRAMES.indexOf(normalizeTimeframe(context.timeframe));
-        const reqTimeframeIdx = TIMEFRAMES.indexOf(normalizeTimeframe(_timeframe));
+        const ctxTimeframe = parseTimeframe(context.timeframe);
+        const reqTimeframe = parseTimeframe(_timeframe);
 
-        if (ctxTimeframeIdx === -1 || reqTimeframeIdx === -1) {
+        if (!ctxTimeframe || !reqTimeframe) {
             if (_ignore_invalid_timeframe) return NaN;
-            throw new Error('Invalid timeframe');
+            throw new Error(`Invalid value of the 'timeframe' argument ('${reqTimeframe ? context.timeframe : _timeframe}') in the 'security_lower_tf' function.`);
         }
+        const ctxSeconds = timeframeSeconds(ctxTimeframe);
+        const reqSeconds = timeframeSeconds(reqTimeframe);
 
-        if (reqTimeframeIdx > ctxTimeframeIdx) {
+        if (reqSeconds > ctxSeconds) {
             if (_ignore_invalid_timeframe) return NaN;
             throw new Error(`Timeframe ${_timeframe} is not lower than or equal to chart timeframe ${context.timeframe}`);
         }
 
-        if (reqTimeframeIdx === ctxTimeframeIdx) {
+        if (formatTimeframe(reqTimeframe) === formatTimeframe(ctxTimeframe)) {
             if (Array.isArray(_expression)) {
                 // Tuple: each element becomes a 1-element PineArrayObject
                 const arrays = _expression.map((v: any) =>
@@ -358,70 +367,69 @@ export function security_lower_tf(context: any) {
         const builtinExpr = detectPureBuiltinExpression(originalSource, context);
 
         if (!context.cache[cacheKey]) {
-            if (builtinExpr !== null) {
-                // ── Fast path ────────────────────────────────────────
-                const fastSecContext = await buildFastBuiltinSecContext(
-                    context, _symbol, _timeframe, _calc_bars_count,
-                    builtinExpr, _expression_name,
-                );
-                context.cache[cacheKey] = {
-                    pineTS: null,
-                    context: fastSecContext,
-                    dataVersion: context.dataVersion,
-                    _fastPath: true,
-                    _fastPathArgs: { builtinExpr },
-                };
-            } else {
-                // ── Slow path: run the user script in a secondary ──
-                // For request.security_lower_tf the secondary's data window
-                // is bounded by the chart's own window — every LTF bar that
-                // contributes to a chart bar falls inside that chart bar's
-                // [openTime, closeTime]. Adding a fixed historical buffer
-                // (the way security.ts does for higher-timeframe warmup)
-                // blows up bar counts dramatically: a 30-day buffer at 1-
-                // minute LTF forces the secondary to iterate ~43,200 extra
-                // bars before the main loop can advance past bar 0, which
-                // manifests as a multi-minute hang on small charts (e.g.
-                // 50 bars on 5m). Use the chart's earliest openTime.
-                const effectiveSDate = context.sDate
-                    || (context.marketData?.length > 0 ? context.marketData[0].openTime : undefined);
-                const adjustedSDate = effectiveSDate;
-
-                const lastBarCloseTime = context.marketData?.length > 0
-                    ? context.marketData[context.marketData.length - 1].closeTime
-                    : 0;
-                const secEDate = lastBarCloseTime || context.eDate || Date.now();
-
-                const pineTS = new PineTS(context.source, _symbol, _timeframe, _calc_bars_count, adjustedSDate, secEDate);
-                pineTS.markAsSecondary();
-
-                // Truncated-slice slow path: when the transpiler emitted a
-                // slice for THIS call's expression name, the secondary
-                // runs the prefix-of-statements ending at the call —
-                // skipping all post-call work the slow path used to drag
-                // along. Falls back to running the FULL user script when
-                // no slice is available.
-                //
-                // For fn-nested calls (Phase 3), `request.param` runs
-                // inside a function scope and the codegen prefixes the
-                // param name with `$$.id + 'pN'` — so the runtime
-                // `_expression_name` is something like `<path>p3` whereas
-                // the slice map is keyed by the bare static `pN`. Extract
-                // the trailing `pN` for the lookup.
-                const exprNameStr = typeof _expression_name === 'string' ? _expression_name : '';
-                const sliceKey = exprNameStr.match(/p\d+$/)?.[0] ?? exprNameStr;
-                const slice = (context as any)._ltfTruncatedBodies?.[sliceKey];
-                let secContext: any;
-                if (slice) {
-                    secContext = await pineTS.runPretranspiled(slice);
+            // Count this new secondary context against the per-run request budget
+            // (fast or slow path, each is a provider fetch on the host's key) so an
+            // uncapped fan-out cannot drain the host operator's provider quota.
+            trackRequestContext(context, 'request.security_lower_tf');
+            try {
+                if (builtinExpr !== null) {
+                    // ── Fast path ────────────────────────────────────────
+                    const fastSecContext = await buildFastBuiltinSecContext(
+                        context, _symbol, _timeframe, _calc_bars_count,
+                        builtinExpr, _expression_name,
+                    );
+                    context.cache[cacheKey] = {
+                        pineTS: null,
+                        context: fastSecContext,
+                        dataVersion: context.dataVersion,
+                        _fastPath: true,
+                        _fastPathArgs: { builtinExpr },
+                    };
                 } else {
-                    secContext = await pineTS.run(context.pineTSCode);
+                    // ── Slow path: run the user script in a secondary ──
+                    // For request.security_lower_tf the secondary's data window
+                    // is bounded by the chart's own window — every LTF bar that
+                    // contributes to a chart bar falls inside that chart bar's
+                    // [openTime, closeTime]. Adding a fixed historical buffer
+                    // (the way security.ts does for higher-timeframe warmup)
+                    // blows up bar counts dramatically: a 30-day buffer at 1-
+                    // minute LTF forces the secondary to iterate ~43,200 extra
+                    // bars before the main loop can advance past bar 0, which
+                    // manifests as a multi-minute hang on small charts (e.g.
+                    // 50 bars on 5m). Use the chart's earliest openTime.
+                    const effectiveSDate = context.sDate
+                        || (context.marketData?.length > 0 ? context.marketData[0].openTime : undefined);
+                    const adjustedSDate = effectiveSDate;
+
+                    const lastBarCloseTime = context.marketData?.length > 0
+                        ? context.marketData[context.marketData.length - 1].closeTime
+                        : 0;
+                    const secEDate = lastBarCloseTime || context.eDate || Date.now();
+
+                    const pineTS = new PineTS(context.source, _symbol, _timeframe, _calc_bars_count, adjustedSDate, secEDate,
+                        { executionBudget: context.executionBudget });
+                    pineTS.markAsSecondary(context);
+
+                    // The call site's truncated slice (the prefix of statements
+                    // ending at the call), else the whole script — see runSecondary.
+                    const secContext = await runSecondary(context, pineTS, _expression_name);
+                    context.cache[cacheKey] = { pineTS, context: secContext, dataVersion: context.dataVersion };
                 }
-                context.cache[cacheKey] = { pineTS, context: secContext, dataVersion: context.dataVersion };
+                if (_ignore_invalid_symbol === true && !(context.cache[cacheKey].context?.data?.openTime?.data?.length > 0)) {
+                    throw new Error(`no data for ${_symbol}`);
+                }
+            } catch (error) {
+                if (error instanceof PineRuntimeError) throw error;
+                // As in request.security: with ignore_invalid_symbol = true a symbol the data source
+                // can't serve gives na (the array id), not an empty array.
+                if (_ignore_invalid_symbol !== true) throw error;
+                context.cache[cacheKey] = { failed: true };
+                context.warn(`request.security_lower_tf(${_symbol}, ${_timeframe}) returns na: ${(error as any)?.message ?? error}`, 'request.security_lower_tf');
             }
         }
 
         const cached = context.cache[cacheKey];
+        if (cached.failed) return NaN;
 
         // Refresh secondary context when main context's data has changed (streaming mode)
         if (context.dataVersion > cached.dataVersion) {

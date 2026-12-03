@@ -53,6 +53,10 @@ const JS_GLOBAL_OBJECTS = new Set([
 export function normalizePineBaseType(pineType: string | undefined): string | undefined {
     if (!pineType || typeof pineType !== 'string') return undefined;
     let s = pineType.trim();
+    // `float[]` / `chart.point[]` are the array shorthand of `array<float>` / `array<chart.point>`;
+    // both must resolve to the same base type or a `method` declared with one spelling never
+    // matches a receiver declared with the other.
+    if (s.endsWith('[]')) return 'array';
     const lt = s.indexOf('<');
     if (lt >= 0) s = s.slice(0, lt);
     const parts = s.split(/\s+/).filter(Boolean);
@@ -67,6 +71,8 @@ export class ScopeManager {
     private arrayPatternElements: Set<string> = new Set();
     private rootParams: Set<string> = new Set();
     private localSeriesVars: Set<string> = new Set();
+    /** Parameters of the user function being transformed (a subset of localSeriesVars). */
+    private functionParams: Set<string> = new Set();
     private varKinds: Map<string, string> = new Map();
     private loopVars: Set<string> = new Set();
     private loopVarNames: Map<string, string> = new Map(); // Map original names to transformed names
@@ -76,10 +82,16 @@ export class ScopeManager {
     private taCallIdCounter: number = 0;
     private userCallIdCounter: number = 0;
     private plotCallIdCounter: number = 0;
+    private bareCallIdCounters: Map<string, number> = new Map();
     private alertCallIdCounter: number = 0;
+    private strategyCloseIdCounter: number = 0;
     private loopGuardCounter: number = 0;
     private hoistingStack: any[][] = [];
+    private hoistingRoots: number[] = [];
     private suppressHoisting: boolean = false;
+    private inLoopTest: boolean = false;
+    private chainHoist: { frame: any[]; depth: number } | null = null;
+    private historyRecordDepth: number = 0;
     private reservedNames: Set<string> = new Set();
     private userFunctions: Set<string> = new Set();
     private userMethods: Set<string> = new Set();
@@ -220,10 +232,26 @@ export class ScopeManager {
             value: `#${this.plotCallIdCounter++}`,
         };
     }
+    // Bare plot functions (bgcolor, barcolor, …) get keys in their own space,
+    // `bgcolor#0`, so they never shift the `#N` keys of untitled plot() calls.
+    public getNextBareCallsiteId(fnName: string): any {
+        const n = this.bareCallIdCounters.get(fnName) ?? 0;
+        this.bareCallIdCounters.set(fnName, n + 1);
+        return {
+            type: 'Literal',
+            value: `${fnName}#${n}`,
+        };
+    }
     public getNextAlertCallId(): any {
         return {
             type: 'Literal',
             value: `alert_${this.alertCallIdCounter++}`,
+        };
+    }
+    public getNextStrategyCloseId(): any {
+        return {
+            type: 'Literal',
+            value: `strategy.close_${this.strategyCloseIdCounter++}`,
         };
     }
     public getNextLoopGuardName(): string {
@@ -280,6 +308,20 @@ export class ScopeManager {
 
     isLocalSeriesVar(name: string): boolean {
         return this.localSeriesVars.has(name);
+    }
+
+    addFunctionParam(name: string): void {
+        this.functionParams.add(name);
+        this.localSeriesVars.add(name);
+    }
+
+    removeFunctionParam(name: string): void {
+        this.functionParams.delete(name);
+        this.localSeriesVars.delete(name);
+    }
+
+    isFunctionParam(name: string): boolean {
+        return this.functionParams.has(name);
     }
 
     // ── UDT registry ────────────────────────────────────────────────────
@@ -393,9 +435,31 @@ export class ScopeManager {
         this.varStaticTypes.delete(varName);
     }
 
+    /**
+     * JS names of every user `method` sharing one Pine name (overloads on different receiver
+     * types), in declaration order. The first keeps `$M_<name>`, later ones get `$M_<name>$<n>`.
+     */
+    private methodCandidates: Map<string, string[]> = new Map();
+
+    addMethodCandidate(pineName: string, jsName: string): void {
+        const list = this.methodCandidates.get(pineName) ?? [];
+        if (!list.includes(jsName)) list.push(jsName);
+        this.methodCandidates.set(pineName, list);
+    }
+
+    getMethodCandidates(pineName: string): string[] {
+        return this.methodCandidates.get(pineName) ?? [];
+    }
+
     setMethodReceiverType(pineName: string, pineType: string): void {
         const base = normalizePineBaseType(pineType);
         if (base) this.methodReceiverTypes.set(pineName, base);
+    }
+
+    /** True when some user `method` is declared with `typeName` as its receiver type. */
+    isMethodReceiverTypeName(typeName: string): boolean {
+        for (const t of this.methodReceiverTypes.values()) if (t === typeName) return true;
+        return false;
     }
 
     getMethodReceiverType(pineName: string): string | undefined {
@@ -510,6 +574,18 @@ export class ScopeManager {
         return newName;
     }
 
+    /**
+     * Hide a variable just declared in the current scope so its initializer resolves
+     * to the enclosing binding. Returns a callback that restores the declaration.
+     */
+    hideCurrentScopeVariable(name: string): () => void {
+        const scope = this.scopes[this.scopes.length - 1];
+        const declared = scope?.get(name);
+        if (declared === undefined) return () => {};
+        scope.delete(name);
+        return () => scope.set(name, declared);
+    }
+
     getVariable(name: string): [string, string] {
         // If it's a loop variable, return it as is
         if (this.loopVars.has(name)) {
@@ -572,8 +648,39 @@ export class ScopeManager {
 
     addHoistedStatement(stmt: any): void {
         if (this.hoistingStack.length > 0 && !this.suppressHoisting) {
-            this.hoistingStack[this.hoistingStack.length - 1].push(stmt);
+            const chainFrame = this.historyRecordDepth > 0 ? this.activeChainFrame() : null;
+            (chainFrame ?? this.hoistingStack[this.hoistingStack.length - 1]).push(stmt);
         }
+    }
+
+    /**
+     * While an `else if` condition is transformed: the hoisting frame of the first `if` of the chain.
+     * TradingView records a history series in an `else if` condition (`f()[1]`) on every bar the whole
+     * `if` statement runs, like one in a lazy `?:` / `and` operand, while a plain call there stays lazy.
+     * Returns the previous value so nested chains can restore it.
+     */
+    setChainHoistFrame(frame: any[] | null): { frame: any[]; depth: number } | null {
+        const prev = this.chainHoist;
+        this.chainHoist = frame ? { frame, depth: this.hoistingStack.length } : null;
+        return prev;
+    }
+
+    restoreChainHoistFrame(prev: { frame: any[]; depth: number } | null): void {
+        this.chainHoist = prev;
+    }
+
+    /** Brackets the lowering of the expression a history series records (the `f()` of `f()[1]`). */
+    enterHistoryRecord(): void {
+        this.historyRecordDepth++;
+    }
+
+    exitHistoryRecord(): void {
+        this.historyRecordDepth--;
+    }
+
+    // Only for statements of the condition itself, not of a block nested in it (an IIFE body).
+    private activeChainFrame(): any[] | null {
+        return this.chainHoist && this.chainHoist.depth === this.hoistingStack.length ? this.chainHoist.frame : null;
     }
 
     /**
@@ -587,10 +694,38 @@ export class ScopeManager {
      *   [2+] = inner scopes (if-blocks, loops, etc.)
      */
     addOuterHoistedStatement(stmt: any): void {
-        if (this.hoistingStack.length > 0 && !this.suppressHoisting) {
+        // Deliberately ignores `suppressHoisting`: that flag keeps calls inline
+        // in positions where they must be evaluated conditionally (while-loop
+        // tests, lazy `?:` / `and` / `or` operands). Built-in TA *variables*
+        // (ta.tr, ta.obv, ...) are the opposite case — they must run on every
+        // bar regardless of where they are referenced — so they always go to
+        // the script body scope. Dropping the statement here would leave the
+        // generated code referencing an undeclared `temp_N`.
+        if (this.hoistingStack.length > 0) {
             const targetIndex = Math.min(1, this.hoistingStack.length - 1);
             this.hoistingStack[targetIndex].push(stmt);
         }
+    }
+
+    /** The body statements of the function being transformed get their hoisting frames from this depth. */
+    enterFunctionHoistingRoot(): void {
+        this.hoistingRoots.push(this.hoistingStack.length);
+    }
+
+    exitFunctionHoistingRoot(): void {
+        this.hoistingRoots.pop();
+    }
+
+    /**
+     * Hoist a statement ahead of the top-level statement of the current function body (or of the
+     * script) that contains the current statement, so it runs whenever that scope runs, even when
+     * the current statement sits in an `if` / loop / `switch` block that does not.
+     */
+    addScopeRootHoistedStatement(stmt: any): boolean {
+        if (this.hoistingStack.length === 0) return false;
+        const root = this.hoistingRoots.length > 0 ? this.hoistingRoots[this.hoistingRoots.length - 1] : 1;
+        this.hoistingStack[Math.min(root, this.hoistingStack.length - 1)].push(stmt);
+        return true;
     }
 
     getCurrentHoistingScope(): any[] | null {
@@ -600,6 +735,22 @@ export class ScopeManager {
 
     setSuppressHoisting(suppress: boolean): void {
         this.suppressHoisting = suppress;
+    }
+
+    setInLoopTest(inLoopTest: boolean): void {
+        this.inLoopTest = inLoopTest;
+    }
+
+    /**
+     * Hoist a statement ahead of the current statement even inside a lazy `and` / `or` / `?:` operand,
+     * where `addHoistedStatement` is suppressed. For values that must be recorded on every bar the
+     * statement runs (the history series of `(expr)[n]`). Not inside a loop test, which is re-evaluated
+     * on each iteration. Returns false when the statement was not hoisted.
+     */
+    addEagerHoistedStatement(stmt: any): boolean {
+        if (this.hoistingStack.length === 0 || this.inLoopTest) return false;
+        (this.activeChainFrame() ?? this.hoistingStack[this.hoistingStack.length - 1]).push(stmt);
+        return true;
     }
 
     shouldSuppressHoisting(): boolean {

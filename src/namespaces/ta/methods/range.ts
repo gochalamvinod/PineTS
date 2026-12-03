@@ -1,21 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { Series } from '../../../Series';
+import { nonNaWindow } from '../utils/nonNaWindow';
+
 /**
  * Range
  *
  * Returns the difference between the highest and lowest values of a series over a given length.
- * Formula: ta.highest(source, length) - ta.lowest(source, length)
+ *
+ * Not `ta.highest - ta.lowest`: TradingView's range keeps the last `length` non-na values
+ * (an na bar is skipped, so the result repeats), returns na until `length` of them have
+ * been seen, and starts its maximum from the smallest positive double, so a window of
+ * negative values measures down from 0 (tests/namespaces/ta/range-na.test.ts).
  */
 export function range(context: any) {
     return (source: any, _length: any, _callId?: string) => {
-        const h = context.pine.ta.highest(source, _length, (_callId || 'range') + '_h');
-        const l = context.pine.ta.lowest(source, _length, (_callId || 'range') + '_l');
+        const length = Series.from(_length).get(0);
+        if (!(length >= 1)) return NaN;
 
-        if (isNaN(h) || isNaN(l)) {
-            return NaN;
-        }
+        const series = Series.from(source);
+        const win = nonNaWindow(context, _callId || `range_${length}`, series, length, 'extremes');
+        if (!win) return NaN;
 
-        return context.precision(h - l);
+        const max = win.max();
+        return context.precision((max > Number.MIN_VALUE ? max : Number.MIN_VALUE) - win.min());
     };
 }
-

@@ -33,7 +33,7 @@ async function generateIndex() {
                 return name === 'new' ? { file: name, export: 'new_fn', classProp: 'new' } : { file: name, export: name, classProp: name };
             });
 
-        const staticMethods = ['new', 'new_bool', 'new_box', 'new_color', 'new_float', 'new_int', 'new_label', 'new_line', 'new_linefill', 'new_string', 'new_table', 'from', 'param'];
+        const staticMethods = ['new', 'new_bool', 'new_box', 'new_color', 'new_float', 'new_int', 'new_label', 'new_line', 'new_linefill', 'new_string', 'new_table', 'from', '__from_int', 'param'];
 
         // --- Generate PineArrayObject.ts ---
         const objectMethods = methods.filter((m) => !staticMethods.includes(m.classProp));
@@ -47,7 +47,7 @@ async function generateIndex() {
         const objectMethodDefs = objectMethods
             .map((m) => {
                 return `    ${m.classProp}(...args: any[]) {
-        return this._${m.classProp}(this, ...args);
+        return this._${m.classProp}(this, ...spreadNamedArgs(args, ARRAY_PARAMS.${m.classProp}, 1));
     }`;
             })
             .join('\n\n');
@@ -71,22 +71,47 @@ async function generateIndex() {
 // Run: npm run generate:array-index
 
 ${objectImports}
+import { spreadNamedArgs } from '../namedArgs';
+import { ARRAY_PARAMS } from '../collectionParams';
+import { boundedArrayText } from './format';
+import { MAX_STRING_CODE_UNITS } from '../limits';
+import { ARRAY_STORE, adoptArray, guardArray } from './capacity';
 
 ${pineArrayTypeEnum}
 
 export class PineArrayObject {
+    // What the built-ins operate on, under a symbol no script can name (see capacity.ts).
+    private [ARRAY_STORE]: any[];
+    // The guard handed to outside code through \`array\`, built on first use.
+    private _array: any[] | undefined;
 ${objectPrivateProps}
 
-    constructor(public array: any, public type: PineArrayType, public context: any) {
+    constructor(array: any[], public type: PineArrayType, public context: any) {
+        this[ARRAY_STORE] = adoptArray(array, context);
+        this._array = undefined;
 ${objectInitProps}
     }
 
+    get array(): any[] { return (this._array ??= guardArray(this[ARRAY_STORE], this.context)); }
+    set array(value: any[]) {
+        this[ARRAY_STORE] = adoptArray(value, this.context);
+        this._array = undefined;
+    }
+
+    // Element count for JavaScript callers (PineTS syntax: \`line.all.length\`); Pine uses size().
+    get length(): number {
+        return this[ARRAY_STORE].length;
+    }
+
     toString(): string {
-        return '[' + this.array.toString().replace(/,/g, ', ') + ']';
+        return boundedArrayText(this, 'tostring', MAX_STRING_CODE_UNITS, 'array.toString', (work, bytes) => {
+            this.context?.executionBudget?.chargeWork(work, 'array.toString');
+            this.context?.executionBudget?.chargeMemory(bytes, 'array.toString');
+        });
     }
 
     [Symbol.iterator]() {
-        return this.array[Symbol.iterator]();
+        return this[ARRAY_STORE][Symbol.iterator]();
     }
 
 ${objectMethodDefs}
@@ -101,7 +126,7 @@ ${objectMethodDefs}
         const getterImports = getters.length > 0 ? getters.map((name) => `import { ${name} } from './getters/${name}';`).join('\n') : '';
 
         // Imports for index file
-        let indexImports = `export { PineArrayObject } from './PineArrayObject';\n\nimport { PineArrayObject } from './PineArrayObject';`;
+        let indexImports = `export { PineArrayObject } from './PineArrayObject';\n\nimport { PineArrayObject } from './PineArrayObject';\nimport { withNamedArgs } from '../namedArgs';\nimport { ARRAY_PARAMS } from '../collectionParams';`;
 
         // Import static method factories
         const staticMethodImports = methods
@@ -132,7 +157,7 @@ ${getters.map((g) => `      ${g}: ${g}`).join(',\n')}
                 if (staticMethods.includes(m.classProp)) {
                     return `    this.${m.classProp} = ${m.export}(context);`;
                 }
-                return `    this.${m.classProp} = (id: PineArrayObject, ...args: any[]) => id.${m.classProp}(...args);`;
+                return `    this.${m.classProp} = withNamedArgs((id: PineArrayObject, ...args: any[]) => id.${m.classProp}(...args), ARRAY_PARAMS.${m.classProp});`;
             })
             .join('\n');
 

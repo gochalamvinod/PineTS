@@ -2,29 +2,30 @@
 
 import { PineMatrixObject } from '../PineMatrixObject';
 import { Context } from '../../../Context.class';
+import { PineRuntimeError } from '../../../errors/PineRuntimeError';
+import { assertMatrixDimensions, chargeCollectionAllocation, chargeCollectionWork } from '../../collectionCapacity';
+import { matrixStore } from '../capacity';
 
 export function reshape(context: Context) {
     return (id: PineMatrixObject, rows: number, cols: number) => {
-        const currentRows = id.matrix.length;
-        const currentCols = currentRows > 0 ? id.matrix[0].length : 0;
+        const source = matrixStore(id);
+        const currentRows = source.length;
+        const currentCols = currentRows > 0 ? source[0].length : 0;
         const currentSize = currentRows * currentCols;
-        const newSize = rows * cols;
+        const newSize = assertMatrixDimensions(rows, cols, 'matrix.reshape');
 
         if (currentSize !== newSize) {
-            // Cannot reshape if element counts don't match
-            //FIXME : handle this
+            throw new PineRuntimeError('The new matrix dimensions must preserve the number of elements.', 'matrix.reshape');
         }
+        chargeCollectionWork(context, newSize, 'matrix.reshape');
+        chargeCollectionAllocation(context, newSize, 'matrix.reshape');
 
         const elements: any[] = [];
         for (let i = 0; i < currentRows; i++) {
             for (let j = 0; j < currentCols; j++) {
-                elements.push(id.matrix[i][j]);
+                elements.push(source[i][j]);
             }
         }
-
-        // Pad or truncate if needed (though reshape usually implies same size)
-        while (elements.length < newSize) elements.push(NaN);
-        if (elements.length > newSize) elements.length = newSize;
 
         const newMatrix: any[][] = [];
         let k = 0;

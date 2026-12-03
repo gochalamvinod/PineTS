@@ -5,9 +5,12 @@ import { LineObject } from '../line/LineObject';
 import { LinefillObject } from './LinefillObject';
 import { NAHelper } from '../Core';
 import { silentInSecondary } from '../silentInSecondary';
+import { consumeDrawingCreation, DrawingStore, validateDrawingMaximum } from '../drawingPolicy';
 
 export class LinefillHelper {
-    private _linefills: LinefillObject[] = [];
+    private _linefills = new DrawingStore<LinefillObject>();
+    private _pairs = new Map<string, LinefillObject>();
+    private _byLine = new Map<LineObject, Set<LinefillObject>>();
 
     constructor(private context: any) {}
 
@@ -28,10 +31,10 @@ export class LinefillHelper {
     public syncToPlot() {
         this._ensurePlotsEntry();
         const time = this.context.marketData[0]?.openTime || 0;
-        // Compact out deleted linefills — bounded array (RC3), transparent output;
-        // rollbackFromBar filters by _createdAtBar, orthogonal to _deleted.
-        this._linefills = this._linefills.filter(lf => !lf._deleted);
-        const allPlotData = this._linefills.map(lf => lf.toPlotData());
+        for (const fill of this._pairs.values()) {
+            if (fill._deleted) this._unindex(fill);
+        }
+        const allPlotData = this._linefills.values().map(lf => lf.toPlotData());
 
         // Split force_overlay linefills into a separate overlay plot
         const regular = allPlotData.filter((lf: any) => !lf.force_overlay);
@@ -96,38 +99,67 @@ export class LinefillHelper {
     // a duplicate. This prevents accumulation when linefill.new() is called
     // every bar without explicitly deleting the old fill.
     @silentInSecondary
-    new(line1: LineObject, line2: LineObject, color: any): LinefillObject {
+    new(line1: LineObject, line2: LineObject, color: any): LinefillObject | null {
+        const maximum = validateDrawingMaximum('max_lines_count', this.context.indicator?.max_lines_count ?? this.context.strategy?.config?.max_lines_count ?? 50);
         // Resolve thunks: in `var` UDT declarations, line.new() calls are hoisted
         // as thunks (functions). Resolve them here so LinefillObject stores actual
         // LineObjects, not unresolved functions.
         const resolvedLine1 = this._resolve(line1) as LineObject;
         const resolvedLine2 = this._resolve(line2) as LineObject;
+        // A linefill needs two lines: with an na line TradingView draws nothing and
+        // linefill.all does not hold it.
+        if (!(resolvedLine1 instanceof LineObject) || !(resolvedLine2 instanceof LineObject)) return null;
         // Extract color from named-args object if the transpiler bundled it
         const rawColor = color && typeof color === 'object' && !Array.isArray(color) && 'color' in color
             ? color.color : color;
         const resolvedColor = this._resolveColor(rawColor);
 
-        // Deduplicate: replace existing linefill between the same line pair
-        if (resolvedLine1 && resolvedLine2) {
-            const id1 = resolvedLine1.id;
-            const id2 = resolvedLine2.id;
-            for (const existing of this._linefills) {
-                if (existing._deleted) continue;
-                const eid1 = existing.line1?.id;
-                const eid2 = existing.line2?.id;
-                if ((eid1 === id1 && eid2 === id2) || (eid1 === id2 && eid2 === id1)) {
-                    // Update existing linefill in-place
-                    existing.color = resolvedColor;
-                    existing._createdAtBar = this.context.idx;
-                    return existing;
-                }
-            }
+        // TradingView replaces the fill for an unordered line pair. Indexing
+        // the pair avoids a full scan on every same-bar creation.
+        const pair = this._pairKey(resolvedLine1, resolvedLine2);
+        const existing = this._pairs.get(pair);
+        if (existing && !existing._deleted) {
+            existing.color = resolvedColor;
+            existing._createdAtBar = this.context.idx;
+            return existing;
+        }
+        if (existing) {
+            this._linefills.delete(existing);
+            this._unindex(existing);
         }
 
+        consumeDrawingCreation(this.context, 'linefill.new');
         const lf = new LinefillObject(resolvedLine1, resolvedLine2, resolvedColor);
+        lf._helper = this;
         lf._createdAtBar = this.context.idx;
-        this._linefills.push(lf);
+        const evicted = this._linefills.add(lf, maximum);
+        if (evicted) this._unindex(evicted);
+        this._index(lf);
         return lf;
+    }
+
+    private _pairKey(line1: LineObject, line2: LineObject): string {
+        return line1.id < line2.id ? `${line1.id}:${line2.id}` : `${line2.id}:${line1.id}`;
+    }
+
+    private _index(fill: LinefillObject): void {
+        this._pairs.set(this._pairKey(fill.line1, fill.line2), fill);
+        for (const line of [fill.line1, fill.line2]) {
+            let fills = this._byLine.get(line);
+            if (!fills) this._byLine.set(line, fills = new Set());
+            fills.add(fill);
+        }
+    }
+
+    private _unindex(fill: LinefillObject): void {
+        const pair = this._pairKey(fill.line1, fill.line2);
+        if (this._pairs.get(pair) === fill) this._pairs.delete(pair);
+        for (const line of [fill.line1, fill.line2]) {
+            const fills = this._byLine.get(line);
+            if (!fills) continue;
+            fills.delete(fill);
+            if (fills.size === 0) this._byLine.delete(line);
+        }
     }
 
     // linefill() direct call — mapped via NAMESPACES_LIKE → linefill.any()
@@ -152,7 +184,8 @@ export class LinefillHelper {
         }
     }
 
-    // linefill.get_line1(id) → series line
+    // linefill.get_line1(id) → series line (still the line after the linefill is deleted;
+    // na when that line itself was deleted, since a deleted line is na)
     get_line1(id: LinefillObject): LineObject | undefined {
         return id ? id.line1 : undefined;
     }
@@ -165,12 +198,19 @@ export class LinefillHelper {
     // linefill.delete(id) → void
     @silentInSecondary
     delete(id: LinefillObject): void {
-        if (id) id._deleted = true;
+        if (!id) return;
+        this._linefills.delete(id);
+        this._unindex(id);
+    }
+
+    // Called by line.delete: the linefills of a deleted line are deleted with it.
+    deleteForLine(line: LineObject): void {
+        for (const fill of Array.from(this._byLine.get(line) ?? [])) this.delete(fill);
     }
 
     // linefill.all — all active linefill objects
     get all(): LinefillObject[] {
-        return this._linefills.filter((lf) => !lf._deleted);
+        return this._linefills.values();
     }
 
     /**
@@ -178,7 +218,10 @@ export class LinefillHelper {
      * Called during streaming rollback to prevent accumulation.
      */
     rollbackFromBar(barIdx: number): void {
-        this._linefills = this._linefills.filter((lf) => lf._createdAtBar < barIdx);
+        for (const fill of this._linefills.values()) {
+            if (fill._createdAtBar >= barIdx) this._unindex(fill);
+        }
+        this._linefills.rollbackFromBar(barIdx);
         this.syncToPlot();
     }
 }

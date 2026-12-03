@@ -1,24 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 LuxAlgo
 import { IProvider, ISymbolInfo } from './marketData/IProvider';
+import { BaseProvider } from './marketData/BaseProvider';
 import { Context } from './Context.class';
 import { splitTickerModifier, withTickerModifier } from './tickerModifier';
+import { createSyminfo } from './namespaces/Syminfo';
 import { Series } from './Series';
 import { Indicator } from './Indicator';
-import { processStrategyOrders, processExitOrders, processMarginCall, finalizeStrategyBar, finalizeStrategyRun, isAdverseFirstBar, applyPendingCloseMarginCall, snapshotStrategyState, restoreStrategyState } from './namespaces/strategy/utils';
+import { toImportResolver } from './imports/Function/FunctionImportResolver.class';
+import type { IImportResolver, ImportResolverFn } from './imports/IImportResolver';
+import type { SourceMode } from './security/SourceMode';
+import { ExecutionBudget } from './security/ExecutionBudget';
+import { PineRuntimeError } from './errors/PineRuntimeError';
+import { compiledArtifactKind } from './transpiler/analysis/VerifiedArtifact';
+import { renderBarAlerts } from './namespaces/alertEvents';
+import { isMarketOpenAt } from './namespaces/marketHours';
+import { processBarOrders, barPath, beginStrategyBar, riskStartBar, riskAtBarClose, processOrdersOnClose, processMarginCall, finalizeStrategyBar, finalizeStrategyRun, applyPendingCloseMarginCall, snapshotStrategyState, restoreStrategyState, snapToTick } from './namespaces/strategy/utils';
 
-// ── Timeframe duration utility ──────────────────────────────────────
-//prettier-ignore
-const TIMEFRAME_DURATION_MS: Record<string, number> = {
-    '1': 60_000, '3': 180_000, '5': 300_000, '15': 900_000, '30': 1_800_000,
-    '60': 3_600_000, '120': 7_200_000, '180': 10_800_000, '240': 14_400_000,
-    '4H': 14_400_000, '1D': 86_400_000, 'D': 86_400_000,
-    '1W': 604_800_000, 'W': 604_800_000,
-    '1M': 30 * 86_400_000, 'M': 30 * 86_400_000,
-};
+import { parseTimeframe, timeframeSeconds } from './timeframe';
+
+type OHLC = { open: number; high: number; low: number; close: number };
+
 function getTimeframeDurationMs(timeframe: string | undefined): number {
-    if (!timeframe) return 86_400_000; // default to 1D when timeframe is unknown
-    return TIMEFRAME_DURATION_MS[timeframe] ?? TIMEFRAME_DURATION_MS[timeframe.toUpperCase()] ?? 86_400_000;
+    const tf = parseTimeframe(timeframe);
+    return tf ? timeframeSeconds(tf) * 1000 : 86_400_000; // default to 1D when timeframe is unknown
 }
 
 /**
@@ -70,8 +75,14 @@ export class PineTS {
     private _currentIndicator: Indicator | null = null;
 
     private _isSecondaryContext: boolean = false;
-    public markAsSecondary() {
+    /**
+     * Mark this instance as the secondary context of a `request.*` call.
+     * It inherits the parent's import resolver. The shared execution budget
+     * must be passed to the constructor before its eager provider load starts.
+     */
+    public markAsSecondary(parent?: Context) {
         this._isSecondaryContext = true;
+        if (parent) this._importResolver = parent.importResolver;
     }
 
     private _syminfo: ISymbolInfo;
@@ -89,15 +100,63 @@ export class PineTS {
     }
 
     private _maxLoops: number = 500000;
+    private _inheritedExecutionBudget?: ExecutionBudget;
+    private _providerLoadBudget: ExecutionBudget;
+    private _hasBegunRun = false;
+    private _executionTimeoutMs?: number;
+    private _abortSignal?: AbortSignal;
 
     /**
-     * Set the maximum number of iterations allowed per loop.
-     * Mirrors TradingView's internal loop protection. If a for/while loop
-     * exceeds this limit, a runtime error is thrown.
-     * @param maxLoops Maximum iterations per loop (default: 500000)
+     * Set the maximum total Pine loop iterations allowed across this run,
+     * including all bars and secondary request contexts.
+     * @param maxLoops Total loop-iteration limit (default: 500000)
      */
     public setMaxLoops(maxLoops: number) {
+        if (!Number.isSafeInteger(maxLoops) || maxLoops < 1) throw new RangeError('maxLoops must be a positive safe integer');
         this._maxLoops = maxLoops;
+        if (!this._inheritedExecutionBudget && !this._hasBegunRun) this._providerLoadBudget.setLoopLimit(maxLoops);
+    }
+
+    /** Set an optional deadline for this run and its secondary contexts. */
+    public setExecutionTimeout(timeoutMs: number): void {
+        if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) throw new RangeError('timeoutMs must be a positive safe integer');
+        this._executionTimeoutMs = timeoutMs;
+        if (!this._inheritedExecutionBudget) this._providerLoadBudget.setDeadline(Date.now() + timeoutMs);
+    }
+
+    /** Cancel this run and its secondary contexts when the signal aborts. */
+    public setAbortSignal(signal: AbortSignal): void {
+        this._abortSignal = signal;
+        if (!this._inheritedExecutionBudget) this._providerLoadBudget.setAbortSignal(signal);
+    }
+
+    private _beginRunBudget(): void {
+        if (this._inheritedExecutionBudget) return;
+        if (!this._hasBegunRun) {
+            this._hasBegunRun = true;
+            return;
+        }
+        // The initial fetch belongs to the first run. Later executions reuse
+        // local candles but get fresh run-wide counters, as before hardening.
+        this._providerLoadBudget = new ExecutionBudget(this._maxLoops, {
+            deadline: this._executionTimeoutMs === undefined ? undefined : Date.now() + this._executionTimeoutMs,
+            signal: this._abortSignal,
+        });
+    }
+
+    private _fillsOnTickGrid: boolean = true;
+
+    /**
+     * Whether the strategy broker trades on the symbol's tick grid (default: true).
+     * Split / dividend adjusted feeds (US equities) carry prices between ticks, e.g. AAPL
+     * 40.8125 with a 0.01 tick. TradingView's broker moves every bar price to the nearest tick
+     * (40.81) before using it for fills, order triggers, trailing stops, margin checks and
+     * sizing, while the script keeps seeing the raw prices. Prices already on the grid are
+     * unaffected. Disable to have the broker use the raw feed prices.
+     * @param enabled Snap broker prices to the tick grid
+     */
+    public setFillsOnTickGrid(enabled: boolean) {
+        this._fillsOnTickGrid = enabled;
     }
 
     private _alertMode: 'realtime' | 'all' = 'realtime';
@@ -111,6 +170,21 @@ export class PineTS {
      */
     public setAlertMode(mode: 'realtime' | 'all') {
         this._alertMode = mode;
+    }
+
+    private _importResolver: IImportResolver | null = null;
+
+    /**
+     * Set where the libraries of `import <user>/<library>/<version> [as alias]`
+     * statements come from: an import resolver (`ImportResolver.GitHub`,
+     * `new FileImportResolver({ dir })`, ...), or a plain function
+     * `(path, info) => source | null`, which is wrapped in a `FunctionImportResolver`.
+     * Resolvers cache what they resolve, so a library is fetched once per
+     * resolver, across runs and `request.security` contexts.
+     * @param resolver An import resolver or function; `null` removes it
+     */
+    public setImportResolver(resolver: IImportResolver | ImportResolverFn | null) {
+        this._importResolver = resolver == null ? null : toImportResolver(resolver);
     }
 
     // ── Visible-range / host environment ────────────────────────────────
@@ -133,6 +207,7 @@ export class PineTS {
     private _lastRunViewport: { left?: number; right?: number } = {};
     private _lastResult: Context | null = null;
     private _lastPineTSCode: Indicator | Function | String | null = null;
+    private _lastSourceMode: SourceMode | null = null;
 
     /**
      * Set the visible range of bars from the host (e.g. chart UI viewport).
@@ -190,7 +265,7 @@ export class PineTS {
      * The pineTSCode argument is optional after the first call — the same code
      * is reused. Pass it again only when the script source itself has changed.
      */
-    public async update(pineTSCode?: Indicator | Function | String): Promise<Context> {
+    public async update(pineTSCode?: Indicator | Function | String, options: { sourceMode?: SourceMode } = {}): Promise<Context> {
         const codeToRun = pineTSCode ?? this._lastPineTSCode;
         if (!codeToRun) {
             throw new Error('pine.update(): pineTSCode is required on the first call.');
@@ -200,12 +275,16 @@ export class PineTS {
         const viewportChanged = this._viewportLeft !== this._lastRunViewport.left
             || this._viewportRight !== this._lastRunViewport.right;
 
-        const needsRun = isFirstRun || (this._usesVisibleRange && viewportChanged);
+        const sourceMode = options.sourceMode ?? 'nativePine';
+        const sourceChanged = pineTSCode !== undefined && pineTSCode !== this._lastPineTSCode;
+        const needsRun = isFirstRun || sourceChanged || sourceMode !== this._lastSourceMode || (this._usesVisibleRange && viewportChanged);
         if (!needsRun) return this._lastResult as Context;
 
+        const result = (await this.run(codeToRun, undefined, undefined, { sourceMode })) as Context;
         this._lastPineTSCode = codeToRun;
+        this._lastSourceMode = sourceMode;
         this._lastRunViewport = { left: this._viewportLeft, right: this._viewportRight };
-        this._lastResult = (await this.run(codeToRun)) as Context;
+        this._lastResult = result;
         return this._lastResult;
     }
 
@@ -216,63 +295,75 @@ export class PineTS {
         private limit?: number,
         private sDate?: number,
         private eDate?: number,
+        options: { executionBudget?: ExecutionBudget; signal?: AbortSignal; deadline?: number } = {},
     ) {
-        this._readyPromise = new Promise((resolve) => {
-            this.loadMarketData(source, tickerId, timeframe, limit, sDate, eDate).then((data) => {
-                const marketData = data;
-
-                //this._periods = marketData.length;
-                this.data = marketData;
-
-                const _open = marketData.map((d) => d.open);
-                const _close = marketData.map((d) => d.close);
-                const _high = marketData.map((d) => d.high);
-                const _low = marketData.map((d) => d.low);
-                const _volume = marketData.map((d) => d.volume);
-                const _hlc3 = marketData.map((d) => (d.high + d.low + d.close) / 3);
-                const _hl2 = marketData.map((d) => (d.high + d.low) / 2);
-                const _ohlc4 = marketData.map((d) => (d.high + d.low + d.open + d.close) / 4);
-                const _hlcc4 = marketData.map((d) => (d.high + d.low + d.close + d.close) / 4);
-                const _openTime = marketData.map((d) => d.openTime);
-                // Providers should supply closeTime as session close time (TV convention).
-                // Safety-net for array-based data or providers that omit closeTime:
-                // estimate as openTime + timeframe duration (accurate for 24/7 crypto).
-                const tfDurationMs = getTimeframeDurationMs(this.timeframe);
-                const _closeTime = marketData.map((d) =>
-                    d.closeTime != null ? d.closeTime : d.openTime + tfDurationMs
-                );
-
-                this.open = _open;
-                this.close = _close;
-                this.high = _high;
-                this.low = _low;
-                this.volume = _volume;
-                this.hl2 = _hl2;
-                this.hlc3 = _hlc3;
-                this.ohlc4 = _ohlc4;
-                this.hlcc4 = _hlcc4;
-                this.openTime = _openTime;
-                this.closeTime = _closeTime;
-
-                if (source && (source as IProvider).getSymbolInfo) {
-                    const symbolInfo = (source as IProvider)
-                        .getSymbolInfo(tickerId)
-                        .then((symbolInfo) => {
-                            this._syminfo = symbolInfo;
-                            this._ready = true;
-                            resolve(true);
-                        })
-                        .catch((error) => {
-                            console.warn('Failed to get symbol info, using default values:', error);
-                            this._ready = true;
-                            resolve(true);
-                        });
-                } else {
-                    this._ready = true;
-                    resolve(true);
-                }
-            });
+        // Data loading starts eagerly in the constructor. Secondary executions
+        // must provide their parent's budget here, before the first provider call.
+        this._inheritedExecutionBudget = options.executionBudget;
+        this._providerLoadBudget = options.executionBudget ?? new ExecutionBudget(this._maxLoops, {
+            signal: options.signal,
+            deadline: options.deadline,
         });
+        this._readyPromise = this._loadData(source, tickerId, timeframe, limit, sDate, eDate);
+        // A failed load rejects ready(), and through it run() / stream(). Until
+        // one of those awaits it nobody handles the rejection, so mark it
+        // handled here (a PineTS that is built and never run must not raise an
+        // unhandled rejection); awaiting _readyPromise still rejects.
+        this._readyPromise.catch(() => {});
+    }
+
+    private async _loadData(source: IProvider | any[], tickerId?: string, timeframe?: string, limit?: number, sDate?: number, eDate?: number) {
+        const marketData = await this.loadMarketData(source, tickerId, timeframe, limit, sDate, eDate);
+
+        //this._periods = marketData.length;
+        this.data = marketData;
+
+        const _open = marketData.map((d) => d.open);
+        const _close = marketData.map((d) => d.close);
+        const _high = marketData.map((d) => d.high);
+        const _low = marketData.map((d) => d.low);
+        const _volume = marketData.map((d) => d.volume);
+        const _hlc3 = marketData.map((d) => (d.high + d.low + d.close) / 3);
+        const _hl2 = marketData.map((d) => (d.high + d.low) / 2);
+        const _ohlc4 = marketData.map((d) => (d.high + d.low + d.open + d.close) / 4);
+        const _hlcc4 = marketData.map((d) => (d.high + d.low + d.close + d.close) / 4);
+        const _openTime = marketData.map((d) => d.openTime);
+        // Providers should supply closeTime as session close time (TV convention).
+        // Safety-net for array-based data or providers that omit closeTime:
+        // estimate as openTime + timeframe duration (accurate for 24/7 crypto).
+        const tfDurationMs = getTimeframeDurationMs(this.timeframe);
+        const _closeTime = marketData.map((d) =>
+            d.closeTime != null ? d.closeTime : d.openTime + tfDurationMs
+        );
+
+        this.open = _open;
+        this.close = _close;
+        this.high = _high;
+        this.low = _low;
+        this.volume = _volume;
+        this.hl2 = _hl2;
+        this.hlc3 = _hlc3;
+        this.ohlc4 = _ohlc4;
+        this.hlcc4 = _hlcc4;
+        this.openTime = _openTime;
+        this.closeTime = _closeTime;
+
+        if (source && (source as IProvider).getSymbolInfo) {
+            try {
+                const budget = this._providerLoadBudget;
+                budget.chargeProviderCall();
+                this._syminfo = await (source as IProvider).getSymbolInfo(tickerId, {
+                    budget,
+                    signal: budget.providerSignal,
+                    deadline: budget.providerDeadline,
+                });
+            } catch (error) {
+                if (error instanceof PineRuntimeError) throw error;
+                console.warn('Failed to get symbol info, using default values:', error);
+            }
+        }
+        this._ready = true;
+        return true;
     }
 
     public setDebugSettings({ ln, debug }: { ln: boolean; debug: boolean }) {
@@ -283,8 +374,33 @@ export class PineTS {
     private async loadMarketData(source: IProvider | any[], tickerId: string, timeframe: string, limit?: number, sDate?: number, eDate?: number) {
         if (Array.isArray(source)) {
             return source;
-        } else {
-            return (source as IProvider).getMarketData(tickerId, timeframe, limit, sDate, eDate);
+        }
+        const budget = this._providerLoadBudget;
+        const requestedLimit = limit == null ? undefined : limit;
+        if (source instanceof BaseProvider) {
+            return source.getMarketData(tickerId, timeframe, requestedLimit, sDate, eDate, {
+                budget,
+                signal: budget.providerSignal,
+                deadline: budget.providerDeadline,
+            });
+        }
+
+        // Third-party IProvider implementations need not extend BaseProvider.
+        // The broker still bounds explicit requests and returned data; providers
+        // must honor the passed signal/deadline to stop in-flight I/O promptly.
+        budget.chargeProviderCall();
+        const release = budget.reserveProviderRawBars(requestedLimit);
+        try {
+            const data = await (source as IProvider).getMarketData(tickerId, timeframe, requestedLimit, sDate, eDate, {
+                signal: budget.providerSignal,
+                deadline: budget.providerDeadline,
+            });
+            if (!Array.isArray(data)) throw new PineRuntimeError('Provider returned invalid market data.', 'request.provider');
+            release();
+            budget.chargeProviderRawBars(data.length);
+            return data;
+        } finally {
+            release();
         }
     }
 
@@ -300,7 +416,7 @@ export class PineTS {
      * @param periods
      * @returns Promise<Context>
      */
-    public run(pineTSCode: Indicator | Function | String, periods?: number): Promise<Context>;
+    public run(pineTSCode: Indicator | Function | String, periods?: number, pageSize?: undefined, options?: { sourceMode?: SourceMode }): Promise<Context>;
     /**
      * Run the Pine Script code with pagination, yielding results page by page.
      * @param pineTSCode
@@ -308,7 +424,7 @@ export class PineTS {
      * @param pageSize
      * @returns AsyncGenerator<Context>
      */
-    public run(pineTSCode: Indicator | Function | String, periods: number | undefined, pageSize: number): AsyncGenerator<Context>;
+    public run(pineTSCode: Indicator | Function | String, periods: number | undefined, pageSize: number, options?: { sourceMode?: SourceMode }): AsyncGenerator<Context>;
     /**
      * Run the Pine Script code and return the resulting context.
      * if pageSize is provided, the function will return an iterator that will yield the results page by page.
@@ -318,8 +434,9 @@ export class PineTS {
      * @param pageSize
      * @returns Context if pageSize is 0 or undefined, or AsyncGenerator<Context> if pageSize > 0
      */
-    public run(pineTSCode: Indicator | Function | String, periods?: number, pageSize?: number): Promise<Context> | AsyncGenerator<Context> {
+    public run(pineTSCode: Indicator | Function | String, periods?: number, pageSize?: number, options: { sourceMode?: SourceMode } = {}): Promise<Context> | AsyncGenerator<Context> {
         const ind = Indicator.from(pineTSCode as any);
+        const sourceMode = options.sourceMode ?? 'nativePine';
         this._currentIndicator = ind;
         // NB: `ind.prepare()` may throw synchronously for malformed Pine /
         // unparseable JS. We push it inside the async path so the throw
@@ -328,9 +445,9 @@ export class PineTS {
 
         if (pageSize && pageSize > 0) {
             const enableLiveStream = typeof this.eDate === 'undefined' && !Array.isArray(this.source);
-            return this._runPaginated(ind, periods, pageSize, enableLiveStream);
+            return this._runPaginated(ind, periods, pageSize, enableLiveStream, sourceMode);
         } else {
-            return this._runComplete(ind, periods);
+            return this._runComplete(ind, periods, sourceMode);
         }
     }
 
@@ -343,7 +460,7 @@ export class PineTS {
      */
     public stream(
         pineTSCode: Indicator | Function | String,
-        options: { pageSize?: number; live?: boolean; interval?: number } = {},
+        options: { pageSize?: number; live?: boolean; interval?: number; sourceMode?: SourceMode } = {},
     ): { on: (event: 'data' | 'error' | 'warning' | 'alert', callback: Function) => void; stop: () => void } {
         const { live = true, interval = 1000 } = options;
         const pageSize = options.pageSize || this.data.length; // Default pageSize to full data if not provided
@@ -386,7 +503,7 @@ export class PineTS {
 
                 // Pass undefined for periods to include all data
                 // We use the generator version directly to control enableLiveStream
-                const iterator = this._runPaginated(ind, undefined, pageSize, enableLiveStream);
+                const iterator = this._runPaginated(ind, undefined, pageSize, enableLiveStream, options.sourceMode ?? 'nativePine');
 
                 for await (const ctx of iterator) {
                     if (stopped) break;
@@ -447,22 +564,46 @@ export class PineTS {
      * additional transpile/parse pass. Used by `request.security_lower_tf`'s
      * slow path to execute the slice produced at primary-transpile time
      * (a truncated body containing only the prefix up to the call). The
-     * caller is responsible for ensuring `transpiledFn` was produced by
-     * this transpiler against the same source — calling this with an
-     * arbitrary function is unsafe.
+     * A provenance-tagged artifact from this transpiler is required;
+     * arbitrary host functions are rejected before execution.
      */
-    public async runPretranspiled(transpiledFn: Function, inputs: Record<string, any> = {}, periods?: number): Promise<Context> {
+    public async runPretranspiled(transpiledFn: Function, inputs: Record<string, any> = {}, periods?: number, options: { sourceMode?: SourceMode } = {}): Promise<Context> {
+        const kind = compiledArtifactKind(transpiledFn);
+        if (!kind) {
+            throw new TypeError('runPretranspiled requires a PineTS compiled artifact');
+        }
+        if (kind === 'trustedJavaScript' && options.sourceMode !== 'trustedJavaScript') {
+            throw new TypeError('runPretranspiled requires explicit trusted JavaScript mode for this artifact');
+        }
+        if (kind === 'verifiedPine' && options.sourceMode === 'trustedJavaScript') {
+            throw new TypeError('A verified Pine artifact cannot be reclassified as trusted JavaScript');
+        }
         await this.ready();
+        this._beginRunBudget();
         if (!periods) periods = this.data.length;
 
         const context = this._initializeContext(null as any, inputs, this._isSecondaryContext);
+        context.pineVersion = (transpiledFn as any)._pineVersion ?? null;
+        context.sourceMode = kind === 'verifiedPine' ? 'nativePine' : 'trustedJavaScript';
         this._transpiledCode = transpiledFn;
+        context.transpiledFn = transpiledFn;
         // Preserve slice attribution on the context so any nested LTF
         // request inside the slice can keep using the same map.
         const slices = (transpiledFn as any)._ltfSlices;
         if (slices) (context as any)._ltfTruncatedBodies = slices;
 
-        await this._executeIterations(context, transpiledFn, this.data.length - periods, this.data.length);
+        // Same split as _runComplete: a request.security secondary run from a slice is
+        // refreshed by updateTail() on live ticks, which needs a restore point before the
+        // last bar.
+        const startIdx = this.data.length - periods;
+        const endIdx = this.data.length;
+        if (endIdx - startIdx > 1) {
+            await this._executeIterations(context, transpiledFn, startIdx, endIdx - 1);
+            (context as any)._varSnapshot = this._snapshotVarState(context);
+            await this._executeIterations(context, transpiledFn, endIdx - 1, endIdx);
+        } else {
+            await this._executeIterations(context, transpiledFn, startIdx, endIdx);
+        }
 
         return context;
     }
@@ -477,15 +618,23 @@ export class PineTS {
      * occurred when var variables were modified in-place during re-execution.
      * @private
      */
-    private async _runComplete(ind: Indicator, periods?: number): Promise<Context> {
+    private async _runComplete(ind: Indicator, periods?: number, sourceMode: SourceMode = 'nativePine'): Promise<Context> {
         await this.ready();
+        this._beginRunBudget();
         if (!periods) periods = this.data.length;
 
-        const prepared = ind.prepare(this._debugSettings);
+        await ind.resolveImports(this._importResolver, this._providerLoadBudget);
+        const prepared = ind.prepare({ ...this._debugSettings, sourceMode });
         this._usesVisibleRange = prepared.usesVisibleRange;
 
         const context = this._initializeContext(ind.source ?? null as any, prepared.inputs, this._isSecondaryContext);
+        context.pineVersion = (prepared.fn as any)._pineVersion ?? null;
+        // The requested mode permits compatibility input; it does not change
+        // the provenance of a versioned Pine artifact compiled by the verifier.
+        context.sourceMode = compiledArtifactKind(prepared.fn) === 'verifiedPine' ? 'nativePine' : 'trustedJavaScript';
+        context._inputsMeta = () => ind.getInputsMeta();
         this._transpiledCode = prepared.fn;
+        context.transpiledFn = prepared.fn;
         // Propagate transpile-time slices (one per request.security_lower_tf
         // call site) onto the Context so the slow path of the LTF runtime
         // can pick the right truncated body to run in the secondary
@@ -522,15 +671,22 @@ export class PineTS {
         periods: number | undefined,
         pageSize: number,
         enableLiveStream: boolean = false,
+        sourceMode: SourceMode = 'nativePine',
     ): AsyncGenerator<Context> {
         await this.ready();
+        this._beginRunBudget();
         if (!periods) periods = this.data.length;
 
-        const prepared = ind.prepare(this._debugSettings);
+        await ind.resolveImports(this._importResolver, this._providerLoadBudget);
+        const prepared = ind.prepare({ ...this._debugSettings, sourceMode });
         this._usesVisibleRange = prepared.usesVisibleRange;
 
         const context = this._initializeContext(ind.source ?? null as any, prepared.inputs, this._isSecondaryContext);
+        context.pineVersion = (prepared.fn as any)._pineVersion ?? null;
+        context.sourceMode = compiledArtifactKind(prepared.fn) === 'verifiedPine' ? 'nativePine' : 'trustedJavaScript';
+        context._inputsMeta = () => ind.getInputsMeta();
         this._transpiledCode = prepared.fn;
+        context.transpiledFn = prepared.fn;
         if (prepared.ltfSlices) (context as any)._ltfTruncatedBodies = prepared.ltfSlices;
 
         const startIdx = this.data.length - periods;
@@ -643,6 +799,9 @@ export class PineTS {
 
             // Step back one position to reprocess last candle
             processedUpToIdx = this.data.length - (newCandles + 1);
+            // The bar forming when live updates began, and every bar after it, are realtime bars.
+            (context as any)._liveFromIdx ??= processedUpToIdx;
+            this._extendRealtime(context, processedUpToIdx, newCandles);
 
             // Roll back drawing objects created during the previous processing of
             // these bars so they don't accumulate on each streaming tick.
@@ -695,6 +854,10 @@ export class PineTS {
         });
 
         pageContext.pineTSCode = fullContext.pineTSCode;
+        pageContext.transpiledFn = fullContext.transpiledFn;
+        pageContext.sourceMode = fullContext.sourceMode;
+        pageContext.pineVersion = fullContext.pineVersion;
+        pageContext.importResolver = fullContext.importResolver;
         pageContext.idx = fullContext.idx;
 
         // Copy only the new results for this page
@@ -745,7 +908,7 @@ export class PineTS {
 
         try {
             // Fetch new data starting from the last candle's open time
-            const newData = await provider.getMarketData(this.tickerId!, this.timeframe!, undefined, lastCandleOpenTime, eDate);
+            const newData = await this.loadMarketData(provider, this.tickerId!, this.timeframe!, undefined, lastCandleOpenTime, eDate);
 
             if (!newData || newData.length === 0) {
                 return { newCandles: 0, updatedLastCandle: false };
@@ -794,7 +957,13 @@ export class PineTS {
         this.ohlc4[index] = (candle.high + candle.low + candle.open + candle.close) / 4;
         this.hlcc4[index] = (candle.high + candle.low + candle.close + candle.close) / 4;
         this.openTime[index] = candle.openTime;
-        this.closeTime[index] = candle.closeTime;
+        this.closeTime[index] = this._closeTimeOf(candle);
+    }
+
+    /** A candle's close time, with the same safety net as the initial load for providers
+     *  that omit it (e.g. on a still-open weekly or monthly bar). */
+    private _closeTimeOf(candle: any): number {
+        return candle.closeTime != null ? candle.closeTime : candle.openTime + getTimeframeDurationMs(this.timeframe);
     }
 
     /**
@@ -813,7 +982,7 @@ export class PineTS {
         this.ohlc4.push((candle.high + candle.low + candle.open + candle.close) / 4);
         this.hlcc4.push((candle.high + candle.low + candle.close + candle.close) / 4);
         this.openTime.push(candle.openTime);
-        this.closeTime.push(candle.closeTime);
+        this.closeTime.push(this._closeTimeOf(candle));
     }
 
     /**
@@ -821,8 +990,8 @@ export class PineTS {
      *
      * Uses snapshot-restore for reliable var state rollback, matching the
      * approach used by _runPaginated. The pop-based _removeLastResult is
-     * only used as a fallback for contexts that have no snapshot (e.g. those
-     * produced by runPretranspiled, which skips the split-execute pattern).
+     * only used as a fallback for contexts that have no snapshot (a run
+     * that executed a single bar).
      *
      * After restoring state and re-executing, a fresh snapshot is taken before
      * the last bar so that subsequent updateTail() calls also have a valid
@@ -844,43 +1013,21 @@ export class PineTS {
         const snapshot = (context as any)._varSnapshot;
         if (snapshot) {
             this._restoreVarState(context, snapshot);
+            // _restoreVarState handles var/let/const/params Series but does NOT
+            // cover result arrays or the market data series on context.data.
+            this._popLastBar(context);
         } else {
-            // No snapshot available (context from runPretranspiled or single-bar
-            // _runComplete) — fall back to pop-based rollback.
+            // No snapshot available (single-bar run) — fall back to pop-based
+            // rollback, which pops the result and market-data series itself.
             this._removeLastResult(context);
         }
-
-        // Pop result + market-data series.
-        // _restoreVarState handles var/let/const/params Series but does NOT
-        // cover result arrays or the market data series on context.data —
-        // those must be popped explicitly here.
-        if (Array.isArray(context.result)) {
-            context.result.pop();
-        } else if (typeof context.result === 'object' && context.result !== null) {
-            for (let key in context.result) {
-                if (Array.isArray(context.result[key])) {
-                    context.result[key].pop();
-                }
-            }
-        }
-
-        context.data.close.data.pop();
-        context.data.open.data.pop();
-        context.data.high.data.pop();
-        context.data.low.data.pop();
-        context.data.volume.data.pop();
-        context.data.hl2.data.pop();
-        context.data.hlc3.data.pop();
-        context.data.ohlc4.data.pop();
-        context.data.hlcc4.data.pop();
-        context.data.openTime.data.pop();
-        if (context.data.closeTime) context.data.closeTime.data.pop();
-        context.data.bar_index.data.pop();
 
         context.dataVersion = (context.dataVersion || 0) + 1;
         context.length = this.data.length;
 
         const processFrom = this.data.length - (newCandles + 1);
+        (context as any)._liveFromIdx ??= processFrom;
+        this._extendRealtime(context, processFrom, newCandles);
         context.rollbackDrawings(processFrom);
 
         // Split execution: process bars before last → snapshot → last bar.
@@ -902,10 +1049,11 @@ export class PineTS {
     }
 
     /**
-     * Remove the last result from context (for updating an open candle)
+     * Pop the last bar's entry from the result and from the market-data
+     * series on context.data.
      * @private
      */
-    private _removeLastResult(context: Context): void {
+    private _popLastBar(context: Context): void {
         if (Array.isArray(context.result)) {
             context.result.pop();
         } else if (typeof context.result === 'object' && context.result !== null) {
@@ -916,7 +1064,7 @@ export class PineTS {
             }
         }
 
-        // Also remove from context.data arrays (last element = most recent in forward array)
+        // Last element = most recent in forward array
         context.data.close.data.pop();
         context.data.open.data.pop();
         context.data.high.data.pop();
@@ -931,6 +1079,14 @@ export class PineTS {
             context.data.closeTime.data.pop();
         }
         context.data.bar_index.data.pop();
+    }
+
+    /**
+     * Remove the last result from context (for updating an open candle)
+     * @private
+     */
+    private _removeLastResult(context: Context): void {
+        this._popLastBar(context);
 
         // Fix: Rollback context variables (let, var, const, params)
         const contextVarNames = ['const', 'var', 'let', 'params'];
@@ -1000,8 +1156,8 @@ export class PineTS {
 
         snapshot.main = snapContainer(context);
         if (context.lctx) {
-            const lctxSnaps: any[] = [];
-            context.lctx.forEach((lctx: any) => lctxSnaps.push(snapContainer(lctx)));
+            const lctxSnaps = new Map<string, any>();
+            context.lctx.forEach((lctx: any, id: string) => lctxSnaps.set(id, snapContainer(lctx)));
             snapshot.lctx = lctxSnaps;
         }
 
@@ -1027,7 +1183,25 @@ export class PineTS {
         if (!snapshot) return;
         const contextVarNames = ['const', 'var', 'let', 'params'];
 
+        // A variable first declared by the discarded execution (e.g. a `var` in a local block first reached
+        // on the realtime bar, such as the flag of a `once`) is rolled back by removing it, so the next
+        // execution initializes it again. A `varip` keeps whatever the discarded execution left in it.
+        const dropNewVariables = (container: any, snap: any) => {
+            let keptVarip = false;
+            for (const ctxVarName of contextVarNames) {
+                if (!container[ctxVarName]) continue;
+                for (const key of Object.keys(container[ctxVarName])) {
+                    const item = container[ctxVarName][key];
+                    if (!(item instanceof Series) || snap?.[ctxVarName]?.[key]) continue;
+                    if (item.varip) keptVarip = true;
+                    else delete container[ctxVarName][key];
+                }
+            }
+            return keptVarip;
+        };
+
         const restoreContainer = (container: any, snap: any) => {
+            dropNewVariables(container, snap);
             for (const ctxVarName of contextVarNames) {
                 if (!snap[ctxVarName] || !container[ctxVarName]) continue;
                 for (const key in snap[ctxVarName]) {
@@ -1038,8 +1212,9 @@ export class PineTS {
                         if (item.data.length > snapInfo.len) {
                             item.data.length = snapInfo.len;
                         }
-                        // Restore the last value (which may have been modified in-place)
-                        if (snapInfo.len > 0 && snapInfo.lastVal !== undefined) {
+                        // Restore the last value (which may have been modified in-place).
+                        // A `varip` keeps the value the discarded execution left in it.
+                        if (snapInfo.len > 0 && snapInfo.lastVal !== undefined && !item.varip) {
                             item.data[snapInfo.len - 1] = snapInfo.lastVal;
                         }
                     }
@@ -1049,11 +1224,11 @@ export class PineTS {
 
         restoreContainer(context, snapshot.main);
         if (context.lctx && snapshot.lctx) {
-            let i = 0;
-            context.lctx.forEach((lctx: any) => {
-                if (snapshot.lctx[i]) restoreContainer(lctx, snapshot.lctx[i]);
-                i++;
-            });
+            for (const [id, lctx] of [...context.lctx]) {
+                const snap = snapshot.lctx.get(id);
+                if (snap) restoreContainer(lctx, snap);
+                else if (!dropNewVariables(lctx, null)) context.lctx.delete(id);
+            }
         }
 
         // Roll the strategy ledger back to its pre-last-bar state (no-op for
@@ -1067,6 +1242,7 @@ export class PineTS {
      * @private
      */
     private _initializeContext(pineTSCode: Function | String, inputs: Record<string, any> = {}, isSecondary: boolean = false): Context {
+        const executionBudget = this._providerLoadBudget;
         const context = new Context({
             marketData: this.data,
             source: this.source,
@@ -1076,9 +1252,10 @@ export class PineTS {
             sDate: this.sDate,
             eDate: this.eDate,
             inputs,
+            executionBudget,
         });
 
-        context.pine.syminfo = this._syminfo;
+        context.pine.syminfo = createSyminfo(this._syminfo);
         // THE CHART TYPE IS THE TICKER (single source of truth): a non-standard chart is
         // addressed by an extended ticker — `new PineTS(source, "SYM;heikinashi", …)` — so
         // the data source can distinguish the chart series from standard-data requests.
@@ -1090,10 +1267,10 @@ export class PineTS {
         const chartModifier = splitTickerModifier(String(this.tickerId ?? '')).modifier;
         context.chartStyle = chartModifier === 'heikinashi' ? 'heikinashi' : 'standard';
         if (this._syminfo && chartModifier === 'heikinashi') {
-            context.pine.syminfo = {
+            context.pine.syminfo = createSyminfo({
                 ...this._syminfo,
                 tickerid: withTickerModifier(String(this._syminfo.tickerid ?? this.tickerId), 'heikinashi'),
-            };
+            });
         }
         // Chart timezone only affects display formatting (log timestamps).
         // It does NOT override syminfo.timezone, which drives computation
@@ -1106,8 +1283,10 @@ export class PineTS {
         context.viewportLeft = this._viewportLeft;
         context.viewportRight = this._viewportRight;
 
-        context.__maxLoops = this._maxLoops;
+        context.__maxLoops = executionBudget.maxLoopIterations;
         context._alertMode = this._alertMode;
+        context._fillsOnTickGrid = this._fillsOnTickGrid;
+        context.importResolver = this._importResolver;
 
         // User-explicit prop overrides flow from the Indicator to the runtime.
         // Read by Core.indicator() and initializeStrategy/strategy.any() to
@@ -1129,8 +1308,132 @@ export class PineTS {
         context.data.closeTime = new Series([]);
 
         context.length = this.data.length;
+        const last = this.data.length - 1;
+        context._realtimeFromIdx = last >= 0 && this._isLiveBar(last) ? last : this.data.length;
 
         return context;
+    }
+
+    /**
+     * A bar receives live data — it is a realtime bar on TradingView — when it has not closed yet and the
+     * market is open. With the market closed (overnight, weekend) TradingView has no realtime bar, even
+     * when the last bar is still in progress (a weekly bar mid-week). A session without hours counts as open.
+     */
+    private _isLiveBar(index: number): boolean {
+        const now = Date.now();
+        if (!(this.closeTime[index] > now)) return false;
+        return isMarketOpenAt(this._syminfo?.session, this._syminfo?.timezone, now) !== false;
+    }
+
+    /**
+     * After a live update re-executes from `processFrom`: the bars that arrived are realtime, and so is the
+     * re-executed bar when it is still receiving live data (e.g. the market reopened mid-week).
+     */
+    private _extendRealtime(context: Context, processFrom: number, newCandles: number): void {
+        let from = context._realtimeFromIdx ?? this.data.length;
+        if (newCandles > 0) from = Math.min(from, processFrom + 1);
+        if (this._isLiveBar(processFrom)) from = Math.min(from, processFrom);
+        context._realtimeFromIdx = from;
+    }
+
+    /**
+     * The broker's fills on a bar of a `calc_on_order_fills` strategy (TradingView, historical bars):
+     *   - the bar is walked point by point along its path (open, nearer extreme, farther extreme,
+     *     close); a fill between two points belongs to the later one;
+     *   - after the points with fills (other than the close) the script runs again, on the complete
+     *     bar, with the broker state at that point. Its orders work from that point on: a market order
+     *     fills at that point's price, limit / stop / exit legs on the rest of the path. Its plots,
+     *     drawings and variables are discarded (`var` is rolled back);
+     *   - the run after a fill at the close is the bar's normal run, which follows this method.
+     * Each path segment is given to the broker as a bar of its own, opening at the segment's start.
+     * @private
+     */
+    private async _processBarWithOrderFills(context: Context, transpiledFn: Function, rawBar: OHLC | null): Promise<void> {
+        const strategy: any = context.strategy;
+        const d: any = context.data;
+        const last = d.close.data.length - 1;
+        const real = { open: d.open.data[last], high: d.high.data[last], low: d.low.data[last], close: d.close.data[last] };
+        // The script sees the raw bar; the broker its tick-grid copy (see _snapBarForBroker).
+        const scriptBar = rawBar ?? real;
+        const setBar = (open: number, high: number, low: number, close: number) => {
+            d.open.data[last] = open;
+            d.high.data[last] = high;
+            d.low.data[last] = low;
+            d.close.data[last] = close;
+        };
+        const path = barPath(real.open, real.high, real.low, real.close);
+        let snapshot: any = null;
+
+        for (let k = 0; k < path.length; k++) {
+            const from = k === 0 ? path[0] : path[k - 1];
+            const to = path[k];
+            setBar(from, Math.max(from, to), Math.min(from, to), to);
+            const fills = strategy._fillCount ?? 0;
+            // Positions on the segment map onto the whole bar's path (excursions).
+            (context as any)._excSeg = k === 0 ? { offset: 0, scale: 0 } : { offset: k - 1, scale: 1 / 3 };
+            processBarOrders(context);
+            (context as any)._excSeg = undefined;
+            // A trade entered inside this segment starts its exit path there; later segments are whole.
+            for (const t of strategy.opentrades) if (t._intrabarEntry?.bar === context.idx) t._intrabarEntry = undefined;
+            if (k === path.length - 1 || (strategy._fillCount ?? 0) === fills) continue;
+
+            setBar(scriptBar.open, scriptBar.high, scriptBar.low, scriptBar.close);
+            if (!snapshot) {
+                snapshot = this._snapshotVarState(context);
+                snapshot.strategy = null;
+            }
+            const plotLengths = new Map<string, number>(Object.entries(context.plots ?? {}).map(([key, p]: [string, any]) => [key, p?.data?.length ?? 0]));
+            const pending = new Set(strategy.pending_orders);
+            context._execTick = (context._execTick || 0) + 1;
+            // The market is at this point of the bar: order levels snap to the tick grid away from it.
+            (context as any)._fillPointPrice = to;
+            await transpiledFn(context);
+            (context as any)._fillPointPrice = undefined;
+            // Orders placed now work from this point of the bar on.
+            for (const o of strategy.pending_orders) if (!pending.has(o) && o.bar === context.idx) o.bar = context.idx - 1;
+            for (const key of Object.keys(context.plots ?? {})) {
+                const len = plotLengths.get(key);
+                if (len === undefined) delete context.plots[key];
+                else if (context.plots[key]?.data?.length > len) context.plots[key].data.length = len;
+            }
+            context.rollbackDrawings(context.idx);
+            this._restoreVarState(context, snapshot);
+        }
+        setBar(real.open, real.high, real.low, real.close);
+        if (snapshot) context._execTick = (context._execTick || 0) + 1;
+    }
+
+    /**
+     * Moves the current bar's prices onto the tick grid for the broker (see setFillsOnTickGrid).
+     * Returns the raw prices to restore before the script runs, or null when nothing moved.
+     * @private
+     */
+    private _snapBarForBroker(context: Context): OHLC | null {
+        if (!this._fillsOnTickGrid || !context.strategy) return null;
+        const mintick = context.pine?.syminfo?.mintick;
+        if (!mintick || mintick <= 0) return null;
+        const d: any = context.data;
+        const last = d.close.data.length - 1;
+        const raw = { open: d.open.data[last], high: d.high.data[last], low: d.low.data[last], close: d.close.data[last] };
+        const snapped = { open: snapToTick(raw.open, mintick), high: snapToTick(raw.high, mintick), low: snapToTick(raw.low, mintick), close: snapToTick(raw.close, mintick) };
+        if (snapped.open === raw.open && snapped.high === raw.high && snapped.low === raw.low && snapped.close === raw.close) return null;
+        this._setBar(context, snapped);
+        context._rawBar = raw;
+        return raw;
+    }
+
+    private _restoreRawBar(context: Context, raw: OHLC): void {
+        this._setBar(context, raw);
+        context._rawBar = undefined;
+    }
+
+    private _setBar(context: Context, bar: OHLC): void {
+        const d: any = context.data;
+        const last = d.close.data.length - 1;
+        d.open.data[last] = bar.open;
+        d.high.data[last] = bar.high;
+        d.low.data[last] = bar.low;
+        d.close.data[last] = bar.close;
     }
 
     /**
@@ -1141,6 +1444,7 @@ export class PineTS {
         const contextVarNames = ['const', 'var', 'let', 'params'];
 
         for (let i = startIdx; i < endIdx; i++) {
+            context.executionBudget.chargeBar();
             context.idx = i;
             context._execTick = (context._execTick || 0) + 1;
 
@@ -1175,28 +1479,36 @@ export class PineTS {
                 // a reversal queued at that close (qty frozen at queue
                 // time) overshoots by exactly the deferred quantity, as TV
                 // does.
+                const rawBar = this._snapBarForBroker(context);
+                beginStrategyBar(context);
+                riskStartBar(context);
                 applyPendingCloseMarginCall(context);
-                processStrategyOrders(context);
-                // Margin checkpoints along the intra-bar path (TV broker
-                // emulator): first at the OPEN right after entries fill;
-                // then at the adverse extreme — BEFORE exit fills when the
-                // bar's first move is adverse for the position (the
-                // extreme precedes the favorable exits on the path), AFTER
-                // them otherwise (favorable exits free margin first). The
-                // 'extreme' checkpoint may schedule a deferred second
-                // margin call at this bar's close (phantom re-check).
-                processMarginCall(context, 'open');
-                const adverseFirst = isAdverseFirstBar(context);
-                if (adverseFirst) processMarginCall(context, 'extreme');
-                processExitOrders(context, 'intrabar');
-                if (!adverseFirst) processMarginCall(context, 'extreme');
+                if (context.strategy.config?.calc_on_order_fills) await this._processBarWithOrderFills(context, transpiledFn, rawBar);
+                else processBarOrders(context);
                 // Latch max_drawdown / max_runup ONCE at the end of the bar so
                 // trades closed mid-bar by TP / SL contribute their realized
                 // P&L (not phantom intra-bar excursions against the raw H/L).
                 finalizeStrategyBar(context);
+                if (rawBar) this._restoreRawBar(context, rawBar);
             }
 
             const result = await transpiledFn(context);
+
+            // Market orders placed on this bar that fill at its close
+            // (process_orders_on_close, close(immediately = true)).
+            // Margin checkpoint at the close, booked after the script saw the bar (TV: the bar's
+            // logged position excludes it) and before the orders filling at the close: a position
+            // opened at the close is first checked at the next open (TV, process_orders_on_close).
+            // A scheduled phantom close call takes its place.
+            if (context.strategy) {
+                const rawBar = this._snapBarForBroker(context);
+                riskAtBarClose(context);
+                if (!(context.strategy as any)._pending_close_mc) processMarginCall(context, 'close');
+                riskAtBarClose(context);
+                processOrdersOnClose(context);
+                if (rawBar) this._restoreRawBar(context, rawBar);
+            }
+            renderBarAlerts(context);
 
             //collect results
             if (typeof result === 'object') {

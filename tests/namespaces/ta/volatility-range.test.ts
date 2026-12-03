@@ -70,7 +70,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { tr, manualTR };
         };
 
-        const { result } = await pineTS.run(sourceCode);
+        const { result } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
         const part = result.tr ? result.tr.reverse().slice(0, 10) : [];
         const manualPart = result.manualTR ? result.manualTR.reverse().slice(0, 10) : [];
 
@@ -103,7 +103,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { tr };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let tr_plotdata = plots['tr']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -152,7 +152,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { upper, middle, lower };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let upper_plotdata = plots['upper']?.data;
         let middle_plotdata = plots['middle']?.data;
@@ -179,7 +179,7 @@ describe('Technical Analysis - Volatility & Range', () => {
 
         const expected_plot = `[2019-05-20T00:00:00.000-00:00]: 6949.544 12463.0707638549 1436.0172361451
 [2019-05-27T00:00:00.000-00:00]: 7667.684 12370.6234723964 2964.7445276036
-[2019-06-03T00:00:00.000-00:00]: 8052.574 10797.4126302848 5307.7353697151
+[2019-06-03T00:00:00.000-00:00]: 8052.574 10797.4126302848 5307.7353697152
 [2019-06-10T00:00:00.000-00:00]: 8460.616 10401.0793229165 6520.1526770835
 [2019-06-17T00:00:00.000-00:00]: 8990.066 13148.2200073913 4831.9119926087
 [2019-06-24T00:00:00.000-00:00]: 9393.228 14330.6232052409 4455.8327947591
@@ -214,7 +214,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2019-05-20').getTime();
@@ -269,7 +269,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { pineMiddle, pineUpper, pineLower };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2019-05-20').getTime();
@@ -326,7 +326,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { pineMiddle, pineUpper, pineLower };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2019-05-20').getTime();
@@ -383,7 +383,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -431,7 +431,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -479,7 +479,7 @@ describe('Technical Analysis - Volatility & Range', () => {
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2018-12-10').getTime();

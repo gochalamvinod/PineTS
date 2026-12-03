@@ -6,10 +6,15 @@ import { VIEWPORT_DEPENDENT_BUILTINS } from '../transpiler/settings';
 import { scanInputs } from './scanInputs';
 import { buildInputProxy } from './inputProxy';
 import { normalizeColorToRgbaHex } from '../namespaces/color/PineColor';
+import { extractPineScriptVersion } from '../transpiler/pineToJS/version';
 import { scanDeclaration } from './scanDeclaration';
 import { propsForDeclaration } from './propsSchema';
 import { buildPropProxy } from './propProxy';
+import { resolveImports } from '../imports/resolveImports';
+import type { IImportResolver } from '../imports/IImportResolver';
 import type { IPineInput, IPineProp, PreparedScript } from './types';
+import { SOURCE_POLICY_VERSION, type SourceMode } from '../security/SourceMode';
+import type { ExecutionBudget } from '../security/ExecutionBudget';
 
 /**
  * The single owner of every per-script artifact. Holds the source, lazily
@@ -46,11 +51,16 @@ export class Indicator {
     declare public readonly prop: Record<string, unknown>;
 
     // Lazy artifacts — populated on first prepare() call.
-    private _prepared: PreparedScript | null = null;
+    private _preparedByMode = new Map<string, PreparedScript>();
+    // Sources of the imported libraries, keyed by import path, and the resolver
+    // they came from — set by resolveImports().
+    private _libraries: Record<string, string> | null = null;
+    private _librariesResolver: IImportResolver | null = null;
     private _inputMeta: IPineInput[] | null = null;
     private _inputValues: Record<string, unknown> = {};
-    private _explicitOverrides = new Set<string>(); // titles the user wrote via .input.X = ...
+    private _explicitOverrides = new Set<string>(); // canonical keys the user wrote via .input.X = ...
     private _inputProxy: Record<string, unknown> | null = null;
+    private _inputMetaByKey = new Map<string, IPineInput>();
 
     // Prop machinery — same lazy pattern as inputs.
     private _propMeta: IPineProp[] | null = null;
@@ -102,29 +112,61 @@ export class Indicator {
      * on the instance, so passing the same Indicator to multiple `pine.run()`
      * calls produces a single transpilation pass.
      *
-     * NB: cache is keyed by *instance identity*, not by options. If you need
-     * different debug settings, create a new Indicator.
+     * Cache entries are separated by source trust mode and policy version.
+     * A JavaScript artifact prepared in trusted mode must never be reused by
+     * a later native-Pine run of this Indicator.
      */
-    public prepare(opts: { debug?: boolean; ln?: boolean } = {}): PreparedScript {
-        if (this._prepared) return this._prepared;
+    public prepare(opts: { debug?: boolean; ln?: boolean; sourceMode?: SourceMode } = {}): PreparedScript {
+        const sourceMode = opts.sourceMode ?? 'nativePine';
+        const cacheKey = `${SOURCE_POLICY_VERSION}:${sourceMode}:${!!opts.debug}:${!!opts.ln}`;
+        const cached = this._preparedByMode.get(cacheKey);
+        if (cached) return cached;
 
-        const fn = transpile(this.source, { debug: !!opts.debug, ln: opts.ln });
+        const fn = transpile(this.source, {
+            debug: !!opts.debug,
+            ln: opts.ln,
+            sourceMode,
+            libraries: this._libraries ?? undefined,
+        });
 
         const usesVisibleRange = detectViewportUsage(fn);
         const ltfSlices = (fn as any)._ltfSlices;
 
-        this._prepared = {
+        const self = this;
+        const prepared: PreparedScript = {
             fn,
-            inputs: this.getRuntimeInputs(),
+            get inputs() {
+                return self.getRuntimeInputs();
+            },
             usesVisibleRange,
             ltfSlices,
         };
-        return this._prepared;
+        this._preparedByMode.set(cacheKey, prepared);
+        return prepared;
+    }
+
+    /**
+     * Fetch the sources of the libraries the script imports (and theirs)
+     * through `resolver`, for `prepare()` to link. `PineTS.run()` calls it with
+     * the resolver set by `setImportResolver`. Run with another resolver, the
+     * Indicator is transpiled again if that resolver serves other sources.
+     * Throws when the script imports a library the resolver does not know.
+     */
+    public async resolveImports(resolver: IImportResolver | null, budget?: ExecutionBudget): Promise<void> {
+        if (typeof this.source !== 'string') return;
+        if (this._libraries && this._librariesResolver === resolver) {
+            budget?.chargeWork(0);
+            return;
+        }
+        const libraries = await resolveImports(this.source, resolver, budget);
+        if (!sameSources(this._libraries ?? {}, libraries)) this._preparedByMode.clear();
+        this._libraries = libraries;
+        this._librariesResolver = resolver;
     }
 
     /** True iff the script references any built-in in `VIEWPORT_DEPENDENT_BUILTINS`. */
-    public usesVisibleRange(): boolean {
-        return this.prepare().usesVisibleRange;
+    public usesVisibleRange(sourceMode: SourceMode = 'nativePine'): boolean {
+        return this.prepare({ sourceMode }).usesVisibleRange;
     }
 
     /**
@@ -132,19 +174,25 @@ export class Indicator {
      * `input.utils.resolveInput`). Composed at call time so live mutations
      * to `.input` between `pine.run()` calls are picked up automatically.
      *
-     * Keys are mixed by design and resolved in this precedence by the runtime:
-     *   1. Legacy constructor `inputs` map        — TITLE-keyed (back-compat)
-     *   2. Explicit `.input[...]` writes          — VARID-keyed (canonical);
-     *      resolveInput checks varId before title, so these take priority.
+     * Keys are mixed by design and resolved in this precedence by the runtime
+     * (inputId → varId → title):
+     *   1. Legacy constructor `inputs` map        — any key (title, varId, `in_N`)
+     *   2. Explicit `.input[...]` writes          — forwarded under the input's
+     *      id (`in_N`, exact) and under its canonical key when no other input
+     *      answers to that name (back-compat for readers of this map).
      *
      * Defaults are NOT included — the runtime falls back to `defval` when no
      * override key matches.
      */
     public getRuntimeInputs(): Record<string, unknown> {
-        const out: Record<string, unknown> = { ...(this.inputs ?? {}) };
+        const out: Record<string, unknown> = Object.assign(Object.create(null), this.inputs ?? {});
         if (this._inputMeta) {
             for (const key of this._explicitOverrides) {
-                out[key] = this._inputValues[key];
+                const value = this._inputValues[key];
+                const meta = this._inputMetaByKey.get(key);
+                if (meta) out[meta.id] = value;
+                const shared = this._inputMeta.some((m) => m !== meta && (m.varId === key || m.title === key));
+                if (!shared) out[key] = value;
             }
         }
         return out;
@@ -197,21 +245,23 @@ export class Indicator {
 
     private _ensureInputsScanned(): void {
         if (this._inputMeta) return;
-        this._inputMeta = scanInputs(this.source);
+        this._inputMeta = scanInputs(this.source, this._libraries ?? undefined);
         // Present color-input defaults in one canonical form: an 8-digit
         // RGBA hex string (#RRGGBBAA). The scanner records them verbatim —
         // `#ff0000`, a `color.red` path, `rgb(...)`, etc. — so normalize
         // here, before the proxy seeds its default values, so getInputsMeta()
         // and `.input` reads agree. Runtime is unaffected (getRuntimeInputs()
         // only forwards explicit overrides, never these defaults).
+        const pineVersion = typeof this.source === 'string' ? extractPineScriptVersion(this.source) : null;
         for (const m of this._inputMeta) {
             if (m.type === 'color' && m.defval !== undefined) {
-                m.defval = normalizeColorToRgbaHex(m.defval);
+                m.defval = normalizeColorToRgbaHex(m.defval, pineVersion);
             }
         }
-        const built = buildInputProxy(this._inputMeta, (title) => this._explicitOverrides.add(title));
+        const built = buildInputProxy(this._inputMeta, (key) => this._explicitOverrides.add(key));
         this._inputValues = built.values;
         this._inputProxy = built.proxy;
+        this._inputMetaByKey = built.metaByKey;
     }
 
     private _getInputProxy(): Record<string, unknown> {
@@ -238,6 +288,11 @@ export class Indicator {
         this._ensurePropsScanned();
         return this._propProxy!;
     }
+}
+
+function sameSources(a: Record<string, string>, b: Record<string, string>): boolean {
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length && keys.every((k) => a[k] === b[k]);
 }
 
 /**

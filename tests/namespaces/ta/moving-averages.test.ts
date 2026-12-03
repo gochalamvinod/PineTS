@@ -19,7 +19,7 @@ describe('Technical Analysis - Moving Averages', () => {
 
         const part = result.values.reverse().slice(0, 10);
         const expected = [
-            98235.8228571429, 98272.5414285715, 98279.7214285715, 98261.685, 98208.3371428572, 98158.2628571429, 98135.2328571429, 98119.8821428572,
+            98235.8228571429, 98272.5414285714, 98279.7214285714, 98261.685, 98208.3371428571, 98158.2628571429, 98135.2328571429, 98119.8821428572,
             98095.6421428572, 98078.9178571429,
         ];
         console.log(' SMA ', part);
@@ -59,7 +59,7 @@ describe('Technical Analysis - Moving Averages', () => {
 
         const part = result.values.reverse().slice(0, 10);
         const expected = [
-            98158.9016190476, 98241.6138095238, 98297.438, 98296.4933333333, 98264.0756190476, 98237.3133333333, 98207.683047619, 98198.606,
+            98158.9016190476, 98241.6138095238, 98297.438, 98296.4933333334, 98264.0756190476, 98237.3133333333, 98207.6830476191, 98198.606,
             98181.0276190476, 98175.0793333333,
         ];
         console.log(' WMA ', part);
@@ -99,8 +99,8 @@ describe('Technical Analysis - Moving Averages', () => {
 
         const part = result.values.reverse().slice(0, 10);
         const expected = [
-            98005.0591428571, 98179.7585714285, 98332.8711428571, 98366.11, 98375.5525714285, 98395.4142857142, 98352.5834285714, 98356.0537142857,
-            98351.7985714286, 98367.4022857142,
+            98005.0591428571, 98179.7585714285, 98332.871142857, 98366.11, 98375.5525714285, 98395.4142857142, 98352.5834285714, 98356.0537142856,
+            98351.7985714285, 98367.4022857142,
         ];
         console.log(' LINREG ', part);
         expect(part).toEqual(arrayPrecision(expected));
@@ -128,7 +128,7 @@ res = ta.linreg(source, 9, 3)
 plot(res, "plot")
 `;
 
-        const { result, plots } = await pineTS.run(pineCode);
+        const { result, plots } = await pineTS.run(pineCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['plot']?.data;
         const startDate = new Date('2019-05-20').getTime();
@@ -183,7 +183,7 @@ plot(res, "plot")
             return { alma };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['alma']?.data;
         const startDate = new Date('2025-08-01').getTime();
@@ -229,7 +229,7 @@ plot(res, "plot")
             return { swma };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['swma']?.data;
         const startDate = new Date('2025-08-01').getTime();
@@ -277,7 +277,7 @@ plot(res, "plot")
             return { vwap };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata = plots['vwap']?.data;
         const startDate = new Date('2025-08-01').getTime();
@@ -330,7 +330,7 @@ plot(res, "plot")
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['_plot']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -402,7 +402,7 @@ plot(res, "plot")
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['_plot']?.data;
         const startDate = new Date('2018-12-10').getTime();
@@ -463,7 +463,7 @@ plot(res, "plot")
             return { res };
         };
 
-        const { result, plots } = await pineTS.run(sourceCode);
+        const { result, plots } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let _plotdata = plots['_plot']?.data;
         const startDate = new Date('2018-12-10').getTime();

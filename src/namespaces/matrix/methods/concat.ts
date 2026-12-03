@@ -2,34 +2,31 @@
 
 import { PineMatrixObject } from '../PineMatrixObject';
 import { Context } from '../../../Context.class';
+import { assertMatrixDimensions, preflightCollectionGrowth } from '../../collectionCapacity';
+import { chargeMatrixGrowth, matrixRestructured, matrixStore } from '../capacity';
 
 export function concat(context: Context) {
     return (id: PineMatrixObject, id2: PineMatrixObject) => {
-        const rows1 = id.matrix.length;
-        const rows2 = id2.matrix.length;
-        if (rows1 === 0) {
-            // If first matrix is empty, assume we adopt the structure of the second
-            // But concat appends rows usually? Or does it append columns?
-            // "The number of columns in both matrices must be identical." -> Vertical concatenation (append rows)
-            for (let i = 0; i < rows2; i++) {
-                id.matrix.push([...id2.matrix[i]]);
-            }
-            return;
-        }
-        
-        // If cols match, append rows
-        const cols1 = id.matrix[0].length;
-        const cols2 = rows2 > 0 ? id2.matrix[0].length : 0;
-        
-        if (cols1 !== cols2 && rows2 > 0) {
-            // Error or ignore? Pine script throws runtime error.
+        const store = matrixStore(id);
+        const store2 = matrixStore(id2);
+        const rows1 = store.length;
+        const rows2 = store2.length;
+        const cols1 = rows1 > 0 ? store[0].length : 0;
+        const cols2 = rows2 > 0 ? store2[0].length : 0;
+        if (rows1 > 0 && cols1 !== cols2 && rows2 > 0) {
             console.error(`matrix.concat: Column count mismatch ${cols1} vs ${cols2}`);
-            return;
+            return id;
         }
-
-        for (let i = 0; i < rows2; i++) {
-            id.matrix.push([...id2.matrix[i]]);
-        }
+        const cols = rows1 > 0 ? cols1 : cols2;
+        const before = assertMatrixDimensions(rows1, cols, 'matrix.concat');
+        const after = assertMatrixDimensions(rows1 + rows2, cols, 'matrix.concat');
+        preflightCollectionGrowth(context, before, after, 'matrix.concat');
+        // Copies, taken before appending so that a matrix can be concatenated to itself.
+        const copiedRows = store2.map((row) => [...row]);
+        chargeMatrixGrowth(context, after - before);
+        for (const row of copiedRows) store.push(row);
+        matrixRestructured(store);
+        // TradingView returns the first matrix itself, so the result aliases id1.
+        return id;
     };
 }
-

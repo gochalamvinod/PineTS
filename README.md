@@ -2,9 +2,11 @@
   <img src="./.github/images/banner.png" alt="PineTS" />
 </p>
 
+<h1 align="center">PineTS</h1>
+
 <p align="center">
   <strong>Pine Script® runtime for JavaScript</strong><br>
-  Run TradingView® indicators in Node.js, browsers, and any JS environment.
+  Run Pine Script® anywhere: PineTS is LuxAlgo's open-source Pine Script® runtime, so indicators written for TradingView® run in Node.js, browsers, and any JS environment.
 </p>
 
 <p align="center">
@@ -23,7 +25,8 @@
   <a href="#usage">Usage</a> •
   <a href="#api-coverage">API Coverage</a> •
   <a href="#documentation">Docs</a> •
-  <a href="#charting-with-vela">Vela</a>
+  <a href="#charting-with-vela">Vela</a> •
+  <a href="#use-with-ai-agents">AI Agents</a>
 </p>
 
 ## What is PineTS?
@@ -109,6 +112,7 @@ console.log('SMA values:', plots['SMA 20'].data);
 - **Time series semantics**: lookbacks, `var` / `let` persistence, bar state
 - **Live streaming**: recalculate on new bars with an event based API
 - **Multiple timeframes**: `request.security()` for MTF indicators
+- **Libraries**: `import` / `export`, with library sources from GitHub, local files, any URL, or memory
 - **High precision**: matches TradingView®'s calculation precision
 - **Your data**: Binance, FMP, Alpaca, or any OHLCV array
 
@@ -180,7 +184,7 @@ console.log('Signal Line:', plots['Signal'].data);
 
 ### Using PineTS Syntax
 
-The same indicators can be written as a JavaScript function using `$.data` and `$.pine`:
+Trusted first-party indicators can also be written as a JavaScript function using `$.data` and `$.pine`. JavaScript requires an explicit trust mode; `run()` accepts only versioned Pine by default:
 
 ```javascript
 import { PineTS, Provider } from 'pinets';
@@ -207,8 +211,10 @@ const { plots } = await pineTS.run(($) => {
     plotchar(bearish, 'Sell Signal');
 
     return { ema9, ema21, atr, bullish, bearish };
-});
+}, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 ```
+
+See [source modes](docs/source-mode.md) for the equivalent `stream()` and `update()` options and the security boundary.
 
 
 
@@ -240,6 +246,19 @@ stream.on('data', (ctx) => {
 
 stream.on('error', (err) => console.error('Stream error:', err));
 ```
+
+### Execution limits
+
+`setMaxLoops()` limits the total number of Pine loop iterations in one run, across all bars and secondary `request.*` contexts. The default is 500,000. An exhausted budget throws `PineRuntimeError`.
+
+```javascript
+const controller = new AbortController();
+pineTS.setMaxLoops(100_000);
+pineTS.setExecutionTimeout(5_000); // milliseconds, checked during execution
+pineTS.setAbortSignal(controller.signal);
+```
+
+The deadline and cancellation signal are checked at loop, function-call, bar, and charged built-in boundaries. A timer on the same JavaScript thread cannot abort synchronous work until that thread yields; a single blocking native operation needs an external worker or process timeout.
 
 
 
@@ -286,6 +305,7 @@ PineTS aims for complete Pine Script® API compatibility. See the [full coverage
 ![ta](./.github/badges/api-ta.svg)
 ![math](./.github/badges/api-math.svg)
 ![request](./.github/badges/api-request.svg)
+![footprint](./.github/badges/api-footprint.svg)
 ![input](./.github/badges/api-input.svg)
 
 ### Data Structures
@@ -324,6 +344,7 @@ Full guides live at **[docs.luxalgo.com/developers/pinets](https://docs.luxalgo.
 - [Getting Started](https://docs.luxalgo.com/developers/pinets/getting-started)
 - [Initialization and Usage](https://docs.luxalgo.com/developers/pinets/initialization-and-usage)
 - [Data Providers](https://docs.luxalgo.com/developers/pinets/data-providers)
+- [Libraries (import / export)](https://docs.luxalgo.com/developers/pinets/libraries)
 - [Pagination and Live Streaming](https://docs.luxalgo.com/developers/pinets/pagination)
 - [Architecture](https://docs.luxalgo.com/developers/pinets/architecture)
 - [API Coverage](https://docs.luxalgo.com/developers/pinets/api-coverage)
@@ -358,6 +379,16 @@ plot(ta.ema(close, 20), color=color.orange, linewidth=2)
 Use `PineWorkerEngine` instead of `PineEngine` when a heavy script should not block the chart. A `strategy()` script runs through the same engine; Vela-pinets maps PineTS's broker-emulator trades onto Vela's price-pane trade markers. Mutable `indicator()` / `strategy()` declaration arguments appear on Vela's **Properties** tab.
 
 **[Vela](https://github.com/LuxAlgo/Vela)** · **[Vela PineTS](https://github.com/LuxAlgo/Vela-pinets)** (`@luxalgo/vela-pinets`)
+
+
+
+## Use with AI agents
+
+[pinets-cli](https://github.com/LuxAlgo/pinets-cli) runs Pine Script® files from the command line with PineTS. The script goes in as a file or on stdin and the plots come out as JSON, so an agent can call it as a tool without a wrapper. Its repository includes skills for Claude Code, OpenAI Codex, and OpenClaw; see its [AI agents guide](https://github.com/LuxAlgo/pinets-cli#use-with-ai-agents).
+
+```bash
+npx pinets-cli run rsi.pine --symbol BTCUSDT --timeframe 60 --quiet
+```
 
 
 
@@ -403,6 +434,7 @@ Use `PineWorkerEngine` instead of `PineEngine` when a heavy script should not bl
 | ✅      | Strategy namespace                           |
 | ✅      | Market data Providers                        |
 | ✅      | Additional data providers                    |
+| ✅      | Libraries (`import` / `export`)              |
 | 🎯     | Pine Script® v6 full compatibility           |
 
 

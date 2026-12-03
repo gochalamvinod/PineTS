@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { Series } from '../../../Series';
+import { extremeBarsOffset } from '../utils/extremeBars';
 
 /**
  * Lowest Bars
@@ -10,29 +11,19 @@ import { Series } from '../../../Series';
  */
 export function lowestbars(context: any) {
     return (source: any, _length: any, _callId?: string) => {
+        // ta.lowestbars(length): the call id lands in the length slot
+        if (typeof _length === 'string' && _callId === undefined) {
+            _callId = _length;
+            _length = source;
+            source = context.data.low;
+        }
         const length = Series.from(_length).get(0);
         const series = Series.from(source);
 
-        // Stateless calculation (accesses past data via Series)
-        
-        if (context.idx < length - 1) {
-            return NaN;
-        }
-
-        let minVal = Infinity;
-        let minOffset = NaN;
-
-        for (let i = 0; i < length; i++) {
-            const val = series.get(i);
-            
-            if (isNaN(val)) continue;
-
-            if (isNaN(minOffset) || val < minVal) {
-                minVal = val;
-                minOffset = -i;
-            }
-        }
-
-        return minOffset;
+        // As on TradingView (since 2026-10-09): the last `length` non-na values (the calls' in a local
+        // block), the NEWEST bar among equal values (extremeBarsOffset).
+        const offset = extremeBarsOffset(context, _callId, series, length, false);
+        // Result depends on historical data availability.
+        return context.idx < length - 1 ? NaN : offset;
     };
 }

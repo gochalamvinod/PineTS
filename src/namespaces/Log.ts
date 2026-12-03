@@ -13,7 +13,7 @@ function getTimezoneOffsetMinutes(timestamp: number, timezone: string): number {
     if (tz === 'UTC' || tz === 'GMT' || tz === 'Etc/UTC') return 0;
 
     // UTC/GMT offset notation: "UTC+5", "GMT-03:30"
-    const offsetMatch = tz.match(/^(?:UTC|GMT)([+-])(\d{1,2})(?::(\d{2}))?$/i);
+    const offsetMatch = tz.match(/^(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?$/i);
     if (offsetMatch) {
         const sign = offsetMatch[1] === '+' ? 1 : -1;
         const hours = parseInt(offsetMatch[2], 10);
@@ -41,8 +41,11 @@ function formatWithTimezone(timestamp: number, offsetMinutes: number) {
 export class Log {
     constructor(private context: Context) {}
 
+    // A message without arguments is printed as written; with arguments it is formatted
+    // like str.format (Java MessageFormat), as on TradingView.
     private logFormat(message: string, ...args: any[]) {
-        return message.replace(/{(\d+)}/g, (match, index) => args[index]);
+        if (args.length === 0) return message;
+        return this.context.pine.str.format(message, ...args);
     }
 
     param(source: any, index: number = 0, name?: string) {

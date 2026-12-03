@@ -1,6 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 import { Series } from '../../../Series';
+import { nonNaWindow } from '../utils/nonNaWindow';
+
+class StochState {
+    lastIdx = -1;
+    // the value of the previous call (committed) and of this one
+    prev = NaN;
+    cur = NaN;
+}
+
+/**
+ * As on TradingView, a bar whose stochastic is na (na source, na high / low, not enough bars) repeats
+ * the previous value.
+ */
+function result(context: any, state: StochState, value: number): number {
+    if (Number.isNaN(value)) {
+        state.cur = state.prev;
+        return state.prev;
+    }
+    state.cur = value;
+    return context.precision(value);
+}
 
 /**
  * Stochastic Oscillator (STOCH)
@@ -18,99 +39,53 @@ import { Series } from '../../../Series';
  * @returns Stochastic value (0-100)
  *
  * @remarks
- * - NaN values in the source series are ignored
  * - Returns NaN during initialization period (when not enough data)
- * - Returns NaN if highest equals lowest (to avoid division by zero)
+ * - A bar whose value would be NaN because of an na input (source, high, low) repeats the previous value
+ * - A flat range (highest equal to lowest) repeats the previous value when the source equals it and
+ *   is NaN otherwise
+ * - The highs and lows are the last `length` non-na values (in a local block, of the calls), as
+ *   ta.highest / ta.lowest; `length` may change from call to call
  */
 export function stoch(context: any) {
     return (source: any, high: any, low: any, _length: any, _callId?: string) => {
         const length = Series.from(_length).get(0);
 
-        // Use incremental calculation with rolling windows for highest/lowest
         if (!context.taState) context.taState = {};
         const stateKey = _callId || `stoch_${length}`;
+        const state: StochState = (context.taState[stateKey] ??= new StochState());
 
-        if (!context.taState[stateKey]) {
-            context.taState[stateKey] = {
-                lastIdx: -1,
-                // Committed state
-                prevHighWindow: [],
-                prevLowWindow: [],
-                // Tentative state
-                currentHighWindow: [],
-                currentLowWindow: [],
-            };
-        }
-
-        const state = context.taState[stateKey];
-
-        // Commit logic
-        if (context.idx > state.lastIdx) {
-            if (state.lastIdx >= 0) {
-                state.prevHighWindow = [...state.currentHighWindow];
-                state.prevLowWindow = [...state.currentLowWindow];
-            }
-            state.lastIdx = context.idx;
-        }
-        
         // Get current values
         const currentSource = Series.from(source).get(0);
         const currentHigh = Series.from(high).get(0);
         const currentLow = Series.from(low).get(0);
 
-        // Handle NaN inputs - skip this bar
-        if (isNaN(currentSource) || isNaN(currentHigh) || isNaN(currentLow)) {
-            // Propagate state
-            state.currentHighWindow = [...state.prevHighWindow];
-            state.currentLowWindow = [...state.prevLowWindow];
-            return NaN;
+        if (context.idx !== state.lastIdx) {
+            state.prev = state.cur;
+            state.lastIdx = context.idx;
         }
-
-        const highWindow = [...state.prevHighWindow];
-        const lowWindow = [...state.prevLowWindow];
-
-        // Add current values to windows
-        highWindow.unshift(currentHigh);
-        lowWindow.unshift(currentLow);
-
-        // Remove oldest values if window exceeds length
-        if (highWindow.length > length) {
-            highWindow.pop();
-            lowWindow.pop();
-        }
-        
-        // Update tentative state
-        state.currentHighWindow = highWindow;
-        state.currentLowWindow = lowWindow;
+        const hw = nonNaWindow(context, `${stateKey}_h`, Series.from(high), length, 'extremes', currentHigh, 'bars');
+        const lw = nonNaWindow(context, `${stateKey}_l`, Series.from(low), length, 'extremes', currentLow, 'bars');
 
         // Not enough data yet
-        if (highWindow.length < length) {
-            return NaN;
+        if (!hw || !lw) {
+            return result(context, state, NaN);
         }
 
-        // Calculate highest high and lowest low over the period
-        let highest = highWindow[0];
-        let lowest = lowWindow[0];
-
-        for (let i = 1; i < length; i++) {
-            if (highWindow[i] > highest) {
-                highest = highWindow[i];
-            }
-            if (lowWindow[i] < lowest) {
-                lowest = lowWindow[i];
-            }
-        }
+        // Highest high and lowest low like ta.highest / ta.lowest: the last `length` non-na values
+        const highest = hw.max();
+        const lowest = lw.min();
 
         // Calculate stochastic
         const range = highest - lowest;
-        
-        // Avoid division by zero
+
+        // A flat range repeats the previous value when the source sits on it; otherwise it is na and
+        // that na is not replaced by the previous value (TradingView).
         if (range === 0) {
+            if (currentSource === lowest) return result(context, state, NaN);
+            state.cur = NaN;
             return NaN;
         }
 
-        const stochastic = 100 * (currentSource - lowest) / range;
-
-        return context.precision(stochastic);
+        return result(context, state, (100 * (currentSource - lowest)) / range);
     };
 }

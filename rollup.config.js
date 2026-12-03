@@ -4,8 +4,7 @@ const LicenseHeader = `
  *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * the Free Software Foundation, version 3.
  *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -18,10 +17,10 @@ const LicenseHeader = `
 
 import json from '@rollup/plugin-json';
 import esbuild from 'rollup-plugin-esbuild';
-import sourcemaps from 'rollup-plugin-sourcemaps';
-import typescriptPaths from 'rollup-plugin-typescript-paths';
+import { typescriptPaths } from 'rollup-plugin-typescript-paths';
 import commonjs from '@rollup/plugin-commonjs';
 import resolve from '@rollup/plugin-node-resolve';
+import { readFileSync } from 'node:fs';
 
 const format = process.env.FORMAT || 'es';
 const build = process.env.BUILD || 'dev';
@@ -59,31 +58,45 @@ const CJSConfigDev = {
             treeShaking: false,
             target: 'node18',
         }),
-        sourcemaps(),
     ],
 };
 
-// Plugin to exclude MockProvider from browser builds
-function excludeMockProvider() {
+// Node.js-only modules (they use fs) and the stubs replacing them in browser builds
+const NODE_ONLY_STUBS = {
+    // Stub that implements IProvider interface but does nothing
+    'Mock/MockProvider.class': `
+        export class MockProvider {
+            async getMarketData() {
+                return [];
+            }
+        }
+    `,
+    // Stub that implements IImportResolver interface but cannot read files
+    'File/FileImportResolver.class': `
+        export class FileImportResolver {
+            configure() {}
+            async resolve() {
+                throw new Error('FileImportResolver is only available in Node.js');
+            }
+        }
+    `,
+};
+
+// Plugin to exclude Node.js-only modules (MockProvider, FileImportResolver) from browser builds
+function excludeNodeOnlyModules() {
     return {
-        name: 'exclude-mock-provider',
+        name: 'exclude-node-only-modules',
         resolveId(source) {
-            // Exclude MockProvider from browser builds
-            if (source.includes('Mock/MockProvider.class') || source.includes('Mock\\MockProvider.class')) {
-                return { id: '\0mock-provider-stub', external: false };
+            for (const path of Object.keys(NODE_ONLY_STUBS)) {
+                if (source.includes(path) || source.includes(path.replace('/', '\\'))) {
+                    return { id: `\0stub:${path}`, external: false };
+                }
             }
             return null;
         },
         load(id) {
-            // Return stub that implements IProvider interface but does nothing
-            if (id === '\0mock-provider-stub') {
-                return `
-                    export class MockProvider {
-                        async getMarketData() {
-                            return [];
-                        }
-                    }
-                `;
+            if (id.startsWith('\0stub:')) {
+                return NODE_ONLY_STUBS[id.slice('\0stub:'.length)] ?? null;
             }
             return null;
         },
@@ -103,7 +116,7 @@ const BrowserConfigDev = {
             ';var PineTS = PineTSLib.PineTS;PineTS.Provider = PineTSLib.Provider;PineTS.Context = PineTSLib.Context;',
     },
     plugins: [
-        excludeMockProvider(),
+        excludeNodeOnlyModules(),
         resolve({
             preferBuiltins: true,
             extensions: ['.js', '.ts', '.json'],
@@ -122,7 +135,6 @@ const BrowserConfigDev = {
             target: 'es2020',
         }),
 
-        sourcemaps(),
     ],
 };
 
@@ -155,7 +167,6 @@ const ESConfigDev = {
             treeShaking: false,
         }),
 
-        sourcemaps(),
     ],
 };
 
@@ -169,7 +180,7 @@ const ESBrowserConfigDev = {
         banner: LicenseHeader,
     },
     plugins: [
-        excludeMockProvider(),
+        excludeNodeOnlyModules(),
         json(),
         resolve({
             preferBuiltins: true,
@@ -188,7 +199,6 @@ const ESBrowserConfigDev = {
             treeShaking: false,
             target: 'es2020',
         }),
-        sourcemaps(),
     ],
 };
 
@@ -222,7 +232,6 @@ const CJSConfigProd = {
             treeShaking: true,
             target: 'node18',
         }),
-        sourcemaps(),
     ],
 };
 
@@ -239,7 +248,7 @@ const BrowserConfigProd = {
             ';var PineTS = PineTSLib.PineTS;PineTS.Provider = PineTSLib.Provider;PineTS.Context = PineTSLib.Context;',
     },
     plugins: [
-        excludeMockProvider(),
+        excludeNodeOnlyModules(),
         resolve({
             preferBuiltins: true,
             extensions: ['.js', '.ts', '.json'],
@@ -258,7 +267,6 @@ const BrowserConfigProd = {
             target: 'es2020',
         }),
 
-        sourcemaps(),
     ],
 };
 
@@ -290,7 +298,6 @@ const ESConfigProd = {
             minify: true,
             treeShaking: true,
         }),
-        sourcemaps(),
     ],
 };
 
@@ -304,7 +311,7 @@ const ESBrowserConfigProd = {
         banner: LicenseHeader,
     },
     plugins: [
-        excludeMockProvider(),
+        excludeNodeOnlyModules(),
         json(),
         resolve({
             preferBuiltins: true,
@@ -323,7 +330,32 @@ const ESBrowserConfigProd = {
             treeShaking: true,
             target: 'es2020',
         }),
-        sourcemaps(),
+    ],
+};
+
+// Node-only opt-in isolation adapter. Keep it out of the browser-facing main
+// entry and publish its child entry beside the adapter as an explicit asset.
+const IsolationNodeConfig = {
+    input: './src/isolation/node.ts',
+    output: {
+        file: './dist/isolation-node.mjs',
+        format: 'es',
+        sourcemap: true,
+        banner: LicenseHeader,
+    },
+    external: (id) => id.startsWith('node:'),
+    plugins: [
+        esbuild({ sourceMap: true, target: 'node20' }),
+        {
+            name: 'emit-isolation-worker',
+            generateBundle() {
+                this.emitFile({
+                    type: 'asset',
+                    fileName: 'isolation-worker.mjs',
+                    source: readFileSync('./src/isolation/worker.mjs', 'utf8'),
+                });
+            },
+        },
     ],
 };
 
@@ -338,6 +370,10 @@ if (format === 'browser') {
 
 if (format === 'browser-es') {
     config = build === 'dev' ? ESBrowserConfigDev : ESBrowserConfigProd;
+}
+
+if (format === 'isolation-node') {
+    config = IsolationNodeConfig;
 }
 
 export default config;

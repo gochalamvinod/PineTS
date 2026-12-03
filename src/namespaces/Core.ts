@@ -2,9 +2,12 @@
 
 import { Series } from '../Series';
 import { PineTypeObject } from './PineTypeObject';
-import { parseArgsForPineParams } from './utils';
+import { extractCallsiteId, parseArgsForPineParams } from './utils';
+import { spreadNamedArgs } from './namedArgs';
 import type { IndicatorOptions, PlotCharOptions } from '../types/PineTypes';
 import { silentInSecondary } from './silentInSecondary';
+import { validateDrawingOptions } from './drawingPolicy';
+import { alertsFireOnBar, pushAlert } from './alertEvents';
 
 //prettier-ignore
 const TIMESTAMP_SIGNATURES = [
@@ -67,6 +70,9 @@ export function parseIndicatorOptions(args: any[]): Partial<IndicatorOptions> {
     return parseArgsForPineParams<Partial<IndicatorOptions>>(args, INDICATOR_SIGNATURE, INDICATOR_ARGS_TYPES);
 }
 
+const LIBRARY_SIGNATURE = ['title', 'overlay', 'dynamic_requests'];
+const LIBRARY_ARGS_TYPES = { title: 'string', overlay: 'boolean', dynamic_requests: 'boolean' };
+
 /**
  * NAHelper implements the dual-use `na` identifier.
  * - Bare `na` → `na.__value` → NaN
@@ -93,19 +99,26 @@ export class NAHelper {
         if (val === null || val === undefined) return true;
         // For numbers, check NaN (Pine Script na for numeric types)
         if (typeof val === 'number') return val !== val;
-        // Objects (arrays, UDTs, etc.) and strings are never na
+        // The na string is the empty string: na("") is true on TradingView.
+        if (val === '') return true;
+        // A deleted drawing (line, label, box, linefill, polyline, table) is na.
+        if (typeof val === 'object' && val._deleted === true) return true;
+        // Other objects (arrays, UDTs, etc.) and other strings are never na
         return false;
     }
 }
 
 /**
- * Alert frequency constants (Pine Script alert.freq_* enum values).
+ * Alert frequency constants (Pine Script alert.freq_* values, as TradingView prints them).
  */
 export const ALERT_FREQ = {
-    freq_all: 'alert.freq_all',
-    freq_once_per_bar: 'alert.freq_once_per_bar',
-    freq_once_per_bar_close: 'alert.freq_once_per_bar_close',
+    freq_all: 'all',
+    freq_once_per_bar: 'once_per_bar',
+    freq_once_per_bar_close: 'once_per_bar_close',
 };
+
+const ALERT_PARAMS = ['message', 'freq'];
+const ALERTCONDITION_PARAMS = ['condition', 'title', 'message'];
 
 /**
  * AlertHelper implements the dual-use `alert` identifier.
@@ -140,14 +153,18 @@ export class AlertHelper {
     }
 
     @silentInSecondary
-    any(message: any, freq?: any, opts?: any): void {
+    any(...args: any[]): void {
+        const injectedCallsiteId = extractCallsiteId(args);
+        const [message, freq] = spreadNamedArgs(args, ALERT_PARAMS);
         const msg = Series.from(message).get(0);
-        const f = freq ? Series.from(freq).get(0) : ALERT_FREQ.freq_once_per_bar;
+        // Earlier PineTS versions used 'alert.freq_all', ...: accept those strings too.
+        const given = freq ? Series.from(freq).get(0) : ALERT_FREQ.freq_once_per_bar;
+        const f = typeof given === 'string' && given.startsWith('alert.freq_') ? given.slice('alert.freq_'.length) : given;
 
         // Extract callsite ID: from transpiler-injected __callsiteId, or fallback counter
         let callsiteId: string;
-        if (opts && typeof opts === 'object' && opts.__callsiteId) {
-            callsiteId = opts.__callsiteId;
+        if (injectedCallsiteId) {
+            callsiteId = injectedCallsiteId;
         } else {
             const execTick = this.context._execTick || 0;
             if (execTick !== this._fallbackLastExecTick) {
@@ -158,19 +175,23 @@ export class AlertHelper {
         }
 
         const barIdx = this.context.idx;
-        const isRealtime = this.context.pine?.barstate?.isrealtime ?? (barIdx === this.context.length - 1);
-        const alertMode = this.context._alertMode || 'realtime';
+        if (!alertsFireOnBar(this.context)) return;
 
-        // In realtime mode, skip historical bars (matches TradingView behavior)
-        if (alertMode === 'realtime' && !isRealtime) return;
+        // A strategy runs on the bar's close unless calc_on_every_tick: every alert() call then
+        // triggers as alert.freq_once_per_bar_close, whatever its `freq` (Pine User Manual, Alerts).
+        const strategy = this.context.strategy;
+        const effective = strategy && strategy.config?.calc_on_every_tick !== true ? ALERT_FREQ.freq_once_per_bar_close : f;
 
         // Per-callsite frequency gating
         const gateKey = `${callsiteId}:${barIdx}`;
 
-        if (f === ALERT_FREQ.freq_once_per_bar) {
+        if (effective === ALERT_FREQ.freq_once_per_bar) {
             if (this._firedKeys.has(gateKey)) return;
             this._firedKeys.add(gateKey);
-        } else if (f === ALERT_FREQ.freq_once_per_bar_close) {
+        } else if (effective === ALERT_FREQ.freq_once_per_bar_close) {
+            // The executions of a calc_on_order_fills strategy after a fill inside the bar are not
+            // the bar's closing iteration.
+            if (this.context._fillPointPrice !== undefined) return;
             const isConfirmed = this.context.pine?.barstate?.isconfirmed ?? true;
             if (!isConfirmed) return;
             if (this._firedKeys.has(gateKey)) return;
@@ -178,11 +199,11 @@ export class AlertHelper {
         }
         // freq_all: no gating, fire every call
 
-        this.context.alerts.push({
+        pushAlert(this.context, {
             type: 'alert',
             id: callsiteId,
             message: msg,
-            freq: f,
+            freq: effective,
             bar_index: barIdx,
             time: this.context.data.openTime?.data?.[barIdx] ?? 0,
         });
@@ -230,8 +251,16 @@ export class Core {
         };
         //TODO : most of these values are not actually used by PineTS, future work should be done to implement them
         // Layer order: spec defaults ← source call args ← user .prop overrides (latest wins).
-        this.context.indicator = { ...defaults, ...options, ...(this.context._propOverrides ?? {}) };
+        const resolved = { ...defaults, ...options, ...(this.context._propOverrides ?? {}) };
+        validateDrawingOptions(resolved);
+        this.context.indicator = resolved;
         return this.context.indicator;
+    }
+
+    // A library run on its own executes its global code, as an indicator would.
+    library(...args) {
+        const unwrapped = args.map((a) => (a instanceof Series ? a.get(0) : a));
+        return this.indicator(parseArgsForPineParams<Partial<IndicatorOptions>>(unwrapped, LIBRARY_SIGNATURE, LIBRARY_ARGS_TYPES));
     }
 
     get bar_index() {
@@ -240,18 +269,35 @@ export class Core {
 
     na(series: any) {
         const val = Series.from(series).get(0);
-        return val === null || val === undefined || (typeof val === 'number' && isNaN(val));
+        // The na string is the empty string: na("") is true on TradingView. A deleted drawing is na.
+        return val === null || val === undefined || val === '' || (typeof val === 'number' && isNaN(val)) || (typeof val === 'object' && val._deleted === true);
     }
     nz(series: any, replacement: number = 0) {
         const val = Series.from(series).get(0);
         const rep = Series.from(replacement).get(0);
         return (val === null || val === undefined || (typeof val === 'number' && isNaN(val))) ? rep : val;
     }
-    fixnan(series: any) {
+    fixnan(series: any, callsite?: string) {
+        // fixnan carries the last non-na value seen by its own call site, so a call inside a
+        // conditional block only knows the bars on which the block ran.
+        if (typeof callsite === 'string') {
+            const val = Series.from(series).get(0);
+            const isNa = val === null || val === undefined || (typeof val === 'number' && isNaN(val));
+            const taState = (this.context.taState ??= {});
+            const key = `fixnan:${this.context.peekId?.() ?? ''}|${callsite}`;
+            const state = (taState[key] ??= { idx: -1, committed: NaN, current: NaN });
+            if (this.context.idx > state.idx) {
+                state.committed = state.current;
+                state.idx = this.context.idx;
+            }
+            state.current = isNa ? state.committed : val;
+            return state.current;
+        }
         const _s = Series.from(series);
         for (let i = 0; i < _s.length; i++) {
             const val = _s.get(i);
-            if (!isNaN(val)) {
+            // `isNaN('#FF0000')` is true, so colors need an explicit na test.
+            if (val != null && !(typeof val === 'number' && isNaN(val))) {
                 return val;
             }
         }
@@ -264,7 +310,8 @@ export class Core {
     private _acFiredKeys: Set<string> = new Set();
 
     @silentInSecondary
-    alertcondition(condition: any, title?: any, message?: any) {
+    alertcondition(...args: any[]) {
+        const [condition, title, message] = spreadNamedArgs(args, ALERTCONDITION_PARAMS);
         const cond = Series.from(condition).get(0);
 
         const barIdx = this.context.idx;
@@ -280,12 +327,10 @@ export class Core {
         const callsiteId = `alertcondition_${this._acCounter++}`;
 
         if (!cond) return;
-
-        const isRealtime = this.context.pine?.barstate?.isrealtime ?? (barIdx === this.context.length - 1);
-        const alertMode = this.context._alertMode || 'realtime';
-
-        // In realtime mode, skip historical bars (matches TradingView behavior)
-        if (alertMode === 'realtime' && !isRealtime) return;
+        // A strategy compiles with alertcondition() calls, but no alert can be created from them
+        // (Pine User Manual, Alerts).
+        if (this.context.strategy) return;
+        if (!alertsFireOnBar(this.context)) return;
 
         // Per-callsite, per-bar dedup — alertcondition fires once per bar per callsite
         // (prevents duplicate emissions when stream() re-executes the live bar)
@@ -293,17 +338,22 @@ export class Core {
         if (this._acFiredKeys.has(gateKey)) return;
         this._acFiredKeys.add(gateKey);
 
-        const t = title ? Series.from(title).get(0) : '';
-        const m = message ? Series.from(message).get(0) : '';
+        // Without a title argument, the condition is named "Alert" (Pine User Manual, Alerts).
+        const t = title !== undefined && title !== null ? String(Series.from(title).get(0) ?? '') : 'Alert';
+        const m = message !== undefined && message !== null ? String(Series.from(message).get(0) ?? '') : '';
 
-        this.context.alerts.push({
-            type: 'alertcondition',
-            id: callsiteId,
-            title: t,
-            message: m,
-            bar_index: barIdx,
-            time: this.context.data.openTime?.data?.[barIdx] ?? 0,
-        });
+        pushAlert(
+            this.context,
+            {
+                type: 'alertcondition',
+                id: callsiteId,
+                title: t,
+                message: m,
+                bar_index: barIdx,
+                time: this.context.data.openTime?.data?.[barIdx] ?? 0,
+            },
+            m,
+        );
     }
     error(...args: any[]) {
         console.error('error called but is currently not implemented', args);
@@ -340,17 +390,22 @@ export class Core {
         // Overload 1: timestamp(dateString)
         // Parse in exchange timezone (not system local time) to match TradingView behaviour.
         if (parsed.dateString !== undefined) {
-            const ds = parsed.dateString.trim();
+            let ds = parsed.dateString.trim();
             // If the string already carries explicit timezone info, honour it
             if (/[Zz]$/.test(ds) || /[+-]\d{2}:?\d{2}$/.test(ds)) {
                 return new Date(ds).getTime();
             }
+            // A `GMT+5` / `UTC-3:30` suffix: the date before it is in that zone.
+            const zoneSuffix = ds.match(/\s+((?:GMT|UTC)[+-]\d{1,2}(?::?\d{2})?)$/i);
+            if (zoneSuffix) ds = ds.slice(0, zoneSuffix.index).trim();
             // Force UTC parse (normalize "YYYY-MM-DD HH:MM" → "YYYY-MM-DDTHH:MMZ")
             // then extract UTC components and reinterpret in exchange timezone.
             const isoStr = ds.includes('T') ? ds + 'Z' : ds.replace(/\s+/, 'T') + 'Z';
-            const utcDate = new Date(isoStr);
+            let utcDate = new Date(isoStr);
+            // Non-ISO formats ("04 Mar 2024 00:00"): read the components as UTC, not machine-local time.
+            if (isNaN(utcDate.getTime())) utcDate = new Date(`${ds} UTC`);
             if (!isNaN(utcDate.getTime())) {
-                const timezone = this.context.pine?.syminfo?.timezone || 'UTC';
+                const timezone = zoneSuffix ? zoneSuffix[1] : this.context.pine?.syminfo?.timezone || 'UTC';
                 return this._timestampFromComponents(
                     timezone,
                     utcDate.getUTCFullYear(),
@@ -397,7 +452,7 @@ export class Core {
         }
 
         // Try parsing as UTC/GMT offset: "UTC+5", "UTC-03:30", "GMT+5:30"
-        const offsetMatch = tzNorm.match(/^(?:UTC|GMT)([+-])(\d{1,2})(?::(\d{2}))?$/i);
+        const offsetMatch = tzNorm.match(/^(?:UTC|GMT)([+-])(\d{1,2})(?::?(\d{2}))?$/i);
         if (offsetMatch) {
             const sign = offsetMatch[1] === '+' ? 1 : -1;
             const offsetHours = parseInt(offsetMatch[2], 10);
@@ -460,7 +515,10 @@ export class Core {
     //types
     bool(series: any) {
         const val = Series.from(series).get(0);
-        return !isNaN(val) && val !== 0;
+        if (typeof val === 'boolean') return val;
+        // A v5 bool can be na, so bool(na) stays na there; v6 bools are never na.
+        if ((val === null || val === undefined || (typeof val === 'number' && isNaN(val))) && this.context?.pineVersion < 6) return NaN;
+        return val !== null && val !== undefined && !isNaN(val) && val !== 0;
     }
     int(series: any) {
         const val = Series.from(series).get(0);
@@ -482,15 +540,18 @@ export class Core {
         //Pine Script seems to be throwing an error for any argument that is not a string
         //the following implementation might need to be updated in the future
         const val = Series.from(series).get(0);
+        // string(na) is the na string, which is the empty string.
+        if (val === null || val === undefined || (typeof val === 'number' && isNaN(val))) return '';
         return val.toString();
     }
 
-    Type(definition: Record<string, string | [string, any]>) {
+    Type(definition: Record<string, string | [string, any]>, typeName?: string) {
         // Extract field names, types, and defaults from definition.
         // Fields can be either 'type' (no default) or ['type', defaultValue].
         const definitionKeys = Object.keys(definition);
         const fieldTypes: Record<string, string> = {};
         const fieldDefaults: Record<string, any> = {};
+        const pineVersion = this.context?.pineVersion;
         for (const key of definitionKeys) {
             let val: any = definition[key];
             // $.param() wraps ['type', default] arrays in Series — unwrap them
@@ -508,6 +569,9 @@ export class Core {
         }
 
         const UDT: any = {
+            // The Pine type name, when the transpiler passed it (only for types that carry a user
+            // `method`): lets `Context.callMethod` recognise an instance of this type.
+            __name__: typeName,
             new: function (...args: any[]) {
                 // Map positional args to field names, applying defaults for missing args
                 const mappedArgs: Record<string, any> = {};
@@ -549,12 +613,23 @@ export class Core {
                         mappedArgs[key] = Series.from(fieldDefaults[key]).get(0);
                     }
                     // else: field remains absent (na/undefined)
+
+                    // An na string field holds the na string, which is the empty string.
+                    if (/(^|\s)string$/.test(fieldTypes[key] ?? '')) {
+                        const v = mappedArgs[key];
+                        if (v === undefined || v === null || (typeof v === 'number' && isNaN(v))) mappedArgs[key] = '';
+                    }
+                    // A v6 bool is never na: an unset bool field is false.
+                    if (pineVersion >= 6 && /(^|\s)bool$/.test(fieldTypes[key] ?? '')) {
+                        const v = mappedArgs[key];
+                        if (v === undefined || v === null || (typeof v === 'number' && isNaN(v))) mappedArgs[key] = false;
+                    }
                 }
                 return new PineTypeObject(mappedArgs, this.context, UDT);
             },
 
             copy: function (object: PineTypeObject) {
-                return new PineTypeObject(object.__def__, this.context, UDT);
+                return new PineTypeObject(object._fieldValues(), this.context, UDT);
             },
 
             // Factory metadata exposed for the request.security_lower_tf

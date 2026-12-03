@@ -20,7 +20,7 @@ describe('Array Manipulation & Logic', () => {
             return { res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -74,7 +74,7 @@ describe('Array Manipulation & Logic', () => {
             return { res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -129,7 +129,7 @@ describe('Array Manipulation & Logic', () => {
             return { res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -185,7 +185,7 @@ describe('Array Manipulation & Logic', () => {
             return { res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -242,7 +242,7 @@ describe('Array Manipulation & Logic', () => {
             return { res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -300,7 +300,7 @@ describe('Array Manipulation & Logic', () => {
             return { res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -331,7 +331,7 @@ describe('Array Manipulation & Logic', () => {
 [2019-03-25T00:00:00.000-00:00]: 4093.12,3973.06,3967.01,3897.55,3784.63
 [2019-04-01T00:00:00.000-00:00]: 5192.3,4093.12,3973.06,3967.01,3897.55
 [2019-04-08T00:00:00.000-00:00]: 5192.3,5161.56,4093.12,3973.06,3967.01
-[2019-04-15T00:00:00.000-00:00]: 5297,5192.3,5161.56,4093.12,3973.06`;
+[2019-04-15T00:00:00.000-00:00]: 5297.0,5192.3,5161.56,4093.12,3973.06`;
 
         console.log('expected_plot', expected_plot);
         console.log('plotdata_str', plotdata_str);
@@ -356,7 +356,7 @@ describe('Array Manipulation & Logic', () => {
             return { b, res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -413,7 +413,7 @@ describe('Array Manipulation & Logic', () => {
             return { b, res };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {

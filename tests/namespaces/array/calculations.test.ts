@@ -21,7 +21,7 @@ describe('Array Calculations & Statistics', () => {
                 variance,
                 variance_biased,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const part_avg = result.avg.reverse().slice(0, 5);
         const part_variance = result.variance.reverse().slice(0, 5);
@@ -32,8 +32,9 @@ describe('Array Calculations & Statistics', () => {
         const expected_variance_biased = [922322990.5924416, 802805242.4571244, 869034022.0606892, 789146979.8976, 813743002.4447612];
 
         expect(part_avg).toEqual(expected_avg);
-        expect(part_variance).toEqual(expected_variance);
-        expect(part_variance_biased).toEqual(expected_variance_biased);
+        // Values around 1e9 carry float noise in their last digit; compare to 2 decimals (~5e-12 relative).
+        part_variance.forEach((v, i) => expect(v).toBeCloseTo(expected_variance[i], 2));
+        part_variance_biased.forEach((v, i) => expect(v).toBeCloseTo(expected_variance_biased[i], 2));
     });
 
     it('AVG, VARIANCE from Array Object', async () => {
@@ -55,7 +56,7 @@ describe('Array Calculations & Statistics', () => {
                 variance,
                 variance_biased,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const part_avg = result.avg.reverse().slice(0, 5);
         const part_variance = result.variance.reverse().slice(0, 5);
@@ -66,8 +67,9 @@ describe('Array Calculations & Statistics', () => {
         const expected_variance_biased = [922322990.5924416, 802805242.4571244, 869034022.0606892, 789146979.8976, 813743002.4447612];
 
         expect(part_avg).toEqual(expected_avg);
-        expect(part_variance).toEqual(expected_variance);
-        expect(part_variance_biased).toEqual(expected_variance_biased);
+        // Values around 1e9 carry float noise in their last digit; compare to 2 decimals (~5e-12 relative).
+        part_variance.forEach((v, i) => expect(v).toBeCloseTo(expected_variance[i], 2));
+        part_variance_biased.forEach((v, i) => expect(v).toBeCloseTo(expected_variance_biased[i], 2));
     });
 
     it('SUM, STDEV', async () => {
@@ -89,7 +91,7 @@ describe('Array Calculations & Statistics', () => {
                 stdev,
                 stdev_biased,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const part_sum = result.sum;
         const part_stdev = result.stdev;
@@ -133,7 +135,7 @@ describe('Array Calculations & Statistics', () => {
                 stdev,
                 stdev_biased,
             };
-        });
+        }, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         const part_sum = result.sum;
         const part_stdev = result.stdev;
@@ -176,7 +178,7 @@ describe('Array Calculations & Statistics', () => {
             return { median, mode, standardize };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -231,7 +233,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, stdev };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -285,7 +287,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, avg };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -341,7 +343,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, variance, variance_unbiased };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -400,7 +402,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, b, covariance, covariance_unbiased };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -457,7 +459,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, range };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -512,7 +514,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, percentrank };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -567,7 +569,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, percentile_linear_interpolation };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {
@@ -622,7 +624,7 @@ describe('Array Calculations & Statistics', () => {
             return { a, percentile_nearest_rank };
         };
 
-        const { result, data } = await pineTS.run(sourceCode);
+        const { result, data } = await pineTS.run(sourceCode, undefined, undefined, { sourceMode: 'trustedJavaScript' });
 
         let plotdata_str = '';
         for (let i = 0; i < data.openTime.data.length; i++) {

@@ -47,7 +47,7 @@ async function generateIndex() {
         const objectMethodDefs = objectMethods
             .map((m) => {
                 return `    ${m.classProp}(...args: any[]) {
-        return this._${m.classProp}(this, ...args);
+        return this._${m.classProp}(this, ...spreadNamedArgs(args, MAP_PARAMS.${m.classProp}, 1));
     }`;
             })
             .join('\n\n');
@@ -57,14 +57,27 @@ async function generateIndex() {
 // Run: npm run generate:map-index
 
 ${objectImports}
+import { spreadNamedArgs } from '../namedArgs';
+import { MAP_PARAMS } from '../collectionParams';
+import { BoundedPineMap } from './capacity';
 
 export class PineMapObject {
-    public map: Map<any, any>;
+    private _map: BoundedPineMap;
+    // 'string' for map<K, string>, whose missing keys read as the na string ("")
+    public valueType?: string;
 ${objectPrivateProps}
 
     constructor(public context: any) {
-        this.map = new Map();
+        this._map = new BoundedPineMap(context);
 ${objectInitProps}
+    }
+
+    get map(): Map<any, any> { return this._map; }
+    set map(value: Map<any, any>) {
+        // Build the replacement completely before making it visible to callers.
+        const next = new BoundedPineMap(this.context);
+        for (const [key, entry] of value) next.set(key, entry);
+        this._map = next;
     }
 
     toString(): string {
@@ -83,7 +96,7 @@ ${objectMethodDefs}
         const getterImports = getters.length > 0 ? getters.map((name) => `import { ${name} } from './getters/${name}';`).join('\n') : '';
 
         // Imports for index file
-        let indexImports = `export { PineMapObject } from './PineMapObject';\n\nimport { PineMapObject } from './PineMapObject';`;
+        let indexImports = `export { PineMapObject } from './PineMapObject';\n\nimport { PineMapObject } from './PineMapObject';\nimport { withNamedArgs } from '../namedArgs';\nimport { MAP_PARAMS } from '../collectionParams';`;
 
         // Import static method factories
         const staticMethodImports = methods
@@ -114,7 +127,7 @@ ${getters.map((g) => `      ${g}: ${g}`).join(',\n')}
                 if (staticMethods.includes(m.classProp)) {
                     return `    this.${m.classProp} = ${m.export}(context);`;
                 }
-                return `    this.${m.classProp} = (id: PineMapObject, ...args: any[]) => id.${m.classProp}(...args);`;
+                return `    this.${m.classProp} = withNamedArgs((id: PineMapObject, ...args: any[]) => id.${m.classProp}(...args), MAP_PARAMS.${m.classProp});`;
             })
             .join('\n');
 

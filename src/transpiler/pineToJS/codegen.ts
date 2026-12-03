@@ -4,12 +4,25 @@
 // JavaScript Code Generator for PineScript AST
 // Transforms ESTree-compatible AST into JavaScript code
 
-import { CONTEXT_PINE_VARS, NAMESPACE_COLLISION_NAMES, JS_RESERVED_WORDS } from '../settings';
+import { CONTEXT_PINE_VARS, NAMESPACE_COLLISION_NAMES, JS_RESERVED_WORDS, BUILTIN_METHOD_NAMES } from '../settings';
+import { BUILTIN_PARAMS } from './builtinParams';
+import { resolveFunctionOverloads } from './overloads';
 
 // Set of names that conflict with Pine context variables/namespaces.
 // Function parameters with these names must be renamed to avoid Phase 2
 // transpiler incorrectly treating them as namespace references (e.g., color.__value()).
 const CONFLICTING_NAMES = new Set(CONTEXT_PINE_VARS);
+
+// `string`, `series string`, `simple string`, ...
+const isStringType = (varType: any) => typeof varType === 'string' && /(^|\s)string$/.test(varType);
+const isNaIdentifier = (node: any) => node?.type === 'Identifier' && node.name === 'na';
+
+// A user function's parameters: names, and default values (null when none).
+// Defaults are literals or built-in variables, so they can be evaluated at a call site.
+interface ParamList {
+    names: string[];
+    defaults: any[];
+}
 
 export class CodeGenerator {
     private indent: number;
@@ -20,10 +33,33 @@ export class CodeGenerator {
     private lastCommentedLine: number;
     private includeSourceComments: boolean;
     private paramRenameCounter: number;
-    // Maps user-defined function names to their ordered parameter names.
+    // Maps user-defined function names to their ordered parameters.
     // Used to resolve named arguments to correct positional slots.
-    private functionParams: Map<string, string[]>;
-    constructor(options: { indentStr?: string; sourceCode?: string; includeSourceComments?: boolean } = {}) {
+    private functionParams: Map<string, ParamList>;
+    // User method name -> parameter lists of its overloads, without the receiver.
+    private methodParams: Map<string, ParamList[]>;
+    // Collision names (NAMESPACE_COLLISION_NAMES) that the user declared as a
+    // FUNCTION. A bare call `name(...)` to one of these can only be the user
+    // function (a constants namespace is not callable), so its callees must
+    // follow the `_$N` rename — unlike variable collisions, where `fill(...)`
+    // still means the built-in.
+    private userFunctionCollisions: Set<string>;
+    // Renamed user FUNCTIONS (collision or reserved name) -> their JS name, for calls made
+    // where a same-named parameter hides the entry in the rename map.
+    private userFunctionRenames: Map<string, string>;
+    // UDT names that were renamed because they are JS reserved words
+    // (`type new`). Type annotation strings naming them are rewritten too.
+    private renamedTypeNames: Set<string>;
+    // Number of methods emitted so far per Pine name (overloads on different receiver types).
+    private methodNameCounts: Map<string, number> = new Map();
+    // Per function scope (script body first): whether a variable name is a string.
+    // `na` stored in a string variable is the na string, which is the empty string.
+    private stringVarScopes: Array<Map<string, boolean>> = [new Map()];
+    // Per function scope (script body first): the declared Pine type of a variable or parameter, if any.
+    private declaredTypeScopes: Array<Map<string, string | null>> = [new Map()];
+    private pineVersion: number | null;
+    constructor(options: { indentStr?: string; sourceCode?: string; includeSourceComments?: boolean; version?: number | null } = {}) {
+        this.pineVersion = options.version ?? null;
         this.indent = 0;
         this.indentStr = options.indentStr || '  ';
         this.output = [];
@@ -33,6 +69,39 @@ export class CodeGenerator {
         this.includeSourceComments = options.includeSourceComments || false; // default false
         this.paramRenameCounter = 0;
         this.functionParams = new Map();
+        this.methodParams = new Map();
+        this.userFunctionCollisions = new Set();
+        this.userFunctionRenames = new Map();
+        this.renamedTypeNames = new Set();
+    }
+
+    /**
+     * Pine Script treats `_` as a write-only discard identifier: it may be
+     * declared any number of times, in any scope, including several times in
+     * the same scope (`[_, s, _] = ...` followed by `[_, t, _] = ...`, or a
+     * plain `_ = expr` repeated). JavaScript forbids re-declaring a `let`/`var`
+     * binding in one scope, so every `_` declaration target is renamed to a
+     * fresh `_$N` placeholder. `$` is not a legal Pine identifier character,
+     * so the placeholders can never collide with user variables.
+     *
+     * Non-`_` duplicates inside one tuple (invalid Pine, but tolerated) fall
+     * back to a numeric suffix so the generated destructuring stays valid JS.
+     */
+    private renameDiscardTargets(elements: any[]) {
+        const seen = new Set<string>();
+        for (const el of elements) {
+            if (!el || el.type !== 'Identifier') continue;
+            if (el.name === '_') {
+                el.name = this.freshDiscardName();
+            } else if (seen.has(el.name)) {
+                el.name = `${el.name}${this.paramRenameCounter++}`;
+            }
+            seen.add(el.name);
+        }
+    }
+
+    private freshDiscardName(): string {
+        return `_$${this.paramRenameCounter++}`;
     }
 
     generate(ast) {
@@ -40,6 +109,9 @@ export class CodeGenerator {
         this.indent = 0;
         this.lastCommentedLine = -1;
         this.functionParams = new Map();
+        this.methodParams = new Map();
+        this.userFunctionCollisions = new Set();
+        this.userFunctionRenames = new Map();
 
         if (ast.type === 'Program') {
             // Pre-scan: collect user-defined function parameter lists and
@@ -53,11 +125,60 @@ export class CodeGenerator {
         return this.output.join('');
     }
 
-    // Pre-scan AST to collect function parameter lists for named-arg resolution
-    // and rename user variables that conflict with Pine namespace names.
+    // Rename user names that conflict with Pine namespaces or JS reserved
+    // words, then collect function parameter lists for named-arg resolution.
+    // Renaming runs first so the parameter map is keyed by the same (possibly
+    // renamed) function name that call-site callees carry after the pass.
     private preProcessAST(ast: any) {
-        this.collectFunctionParams(ast);
+        resolveFunctionOverloads(ast);
         this.renameConflictingVariables(ast);
+        this.renameFunctionsSharingTypeNames(ast);
+        this.collectFunctionParams(ast);
+    }
+
+    /**
+     * Pine keeps UDTs and functions in separate namespaces (`type level` next
+     * to `level(...) => line.new(...)`), but both become bindings in one JS
+     * scope. The function is renamed with the collision-proof `_$N` suffix:
+     * it is only ever referenced as a bare callee, while the type name also
+     * lives in annotation strings (`array<level>`, `level l`).
+     * Methods are skipped — their `$M_` prefix already avoids the clash.
+     */
+    private renameFunctionsSharingTypeNames(ast: any) {
+        const typeNames = new Set<string>();
+        for (const node of ast.body) {
+            if (node.type === 'TypeDefinition' && typeof node.name === 'string') typeNames.add(node.name);
+        }
+        if (typeNames.size === 0) return;
+
+        const renameMap = new Map<string, string>();
+        for (const node of ast.body) {
+            const name = node.type === 'FunctionDeclaration' && !node.id?.isMethod ? node.id?.name : undefined;
+            if (name && typeNames.has(name) && !renameMap.has(name)) {
+                renameMap.set(name, `${name}_$${this.paramRenameCounter++}`);
+            }
+        }
+        if (renameMap.size === 0) return;
+
+        const walk = (node: any) => {
+            if (!node || typeof node !== 'object') return;
+            if (node.type === 'FunctionDeclaration' && !node.id?.isMethod && renameMap.has(node.id?.name)) {
+                node.id.name = renameMap.get(node.id.name);
+            }
+            if (node.type === 'CallExpression' && node.callee?.type === 'Identifier' && renameMap.has(node.callee.name)) {
+                node.callee.name = renameMap.get(node.callee.name);
+            }
+            for (const key of Object.keys(node)) {
+                if (key === 'type') continue;
+                const val = node[key];
+                if (Array.isArray(val)) {
+                    for (const child of val) walk(child);
+                } else if (val && typeof val === 'object' && val.type) {
+                    walk(val);
+                }
+            }
+        };
+        walk(ast);
     }
 
     /**
@@ -70,7 +191,11 @@ export class CodeGenerator {
      *  1. Pine namespace collisions (NAMESPACE_COLLISION_NAMES — e.g. `fill`,
      *     `size`, `color`, `line`): user variable would shadow the namespace
      *     destructured from `$.pine`. The CALL SITE `fill(...)` is the
-     *     namespace, NOT the renamed variable, so callees are NOT renamed.
+     *     namespace, NOT the renamed variable, so callees are NOT renamed —
+     *     UNLESS the user declared a FUNCTION with that name
+     *     (`position(x) => close + x`, valid Pine): then a bare call
+     *     `position(14)` can only be the user function and its callees ARE
+     *     renamed (tracked in `userFunctionCollisions`).
      *
      *  2. JS reserved keyword collisions (JS_RESERVED_WORDS — e.g. `delete`,
      *     `super`, `static`): the generated JS would fail to parse
@@ -83,14 +208,25 @@ export class CodeGenerator {
      * Renaming rules (common):
      * - Variable declaration target (let fill = ...)  → renamed
      * - Function declaration name (function delete()) → renamed (class 2 only)
+     * - UDT type name (type new → const new = Type)   → renamed (class 2 only),
+     *   together with every type annotation naming it (`new n = ...`,
+     *   `array<new>`, field types, `__pineUdtVar` markers)
      * - Assignment target (fill := ...)               → renamed
      * - Bare identifier read (return fill)            → renamed
-     * - MemberExpression object (size.tiny)           → NOT renamed
+     * - MemberExpression object (size.tiny)           → NOT renamed (class 1:
+     *   a namespace access) / renamed (class 2: `new.new()`, `delete.x` can
+     *   only be the user's UDT or variable — no Pine namespace has that name)
      * - MemberExpression property (obj.delete)        → NOT renamed
      * - Object property key ({size: ...})             → NOT renamed
+     *
+     * Function parameters shadow a renamed global of the same name inside
+     * their function: the body is walked with that name removed from the map.
+     * Parameters themselves are renamed later, per function, in
+     * `generateFunctionDeclaration`.
      */
     private renameConflictingVariables(ast: any) {
         const renameMap = new Map<string, string>();
+        this.renamedTypeNames = new Set();
 
         // Collect conflicting variable names from the entire program
         this.collectConflictingVarNames(ast, renameMap);
@@ -99,6 +235,17 @@ export class CodeGenerator {
             // Apply context-aware renaming across the entire program body
             this.renameVariableRefsInAST(ast, renameMap);
         }
+    }
+
+    /**
+     * Rewrite a Pine type annotation string (`new`, `array<new>`, `new[]`,
+     * `series new`) so renamed UDT names are followed. Only names collected as
+     * renamed TYPES are substituted — a variable that shares its name with a
+     * built-in type never appears in an annotation.
+     */
+    private renameTypeString(typeStr: any, renameMap: Map<string, string>): any {
+        if (typeof typeStr !== 'string' || this.renamedTypeNames.size === 0) return typeStr;
+        return typeStr.replace(/[A-Za-z_]\w*/g, (m) => (this.renamedTypeNames.has(m) && renameMap.has(m) ? renameMap.get(m)! : m));
     }
 
     /**
@@ -148,12 +295,27 @@ export class CodeGenerator {
         // name visible at the call site (`obj.delete()` looks up `delete`,
         // not `delete_$0`), breaking UFCS retargeting in ExpressionTransformer.
         if (node.type === 'FunctionDeclaration') {
-            if (node.id?.type === 'Identifier' &&
-                !node.id.isMethod &&
-                this.isReservedName(node.id.name) &&
-                !renameMap.has(node.id.name)) {
-                renameMap.set(node.id.name, `${node.id.name}_$${this.paramRenameCounter++}`);
+            if (node.id?.type === 'Identifier' && !node.id.isMethod && this.isReservedName(node.id.name)) {
+                if (!renameMap.has(node.id.name)) {
+                    renameMap.set(node.id.name, `${node.id.name}_$${this.paramRenameCounter++}`);
+                }
+                this.userFunctionRenames.set(node.id.name, renameMap.get(node.id.name)!);
+                // Remember that this collision name is a user FUNCTION so that
+                // bare call sites `name(...)` follow the rename (see
+                // renameVariableRefsInAST). Overloads share one entry.
+                if (NAMESPACE_COLLISION_NAMES.has(node.id.name)) {
+                    this.userFunctionCollisions.add(node.id.name);
+                }
             }
+        }
+
+        // UDT named with a JS reserved word (`type new`, `type function`) —
+        // valid Pine, but `const new = Type({...})` is not valid JS.
+        if (node.type === 'TypeDefinition' && typeof node.name === 'string' && JS_RESERVED_WORDS.has(node.name)) {
+            if (!renameMap.has(node.name)) {
+                renameMap.set(node.name, `${node.name}_$${this.paramRenameCounter++}`);
+            }
+            this.renamedTypeNames.add(node.name);
         }
 
         for (const key of Object.keys(node)) {
@@ -182,19 +344,78 @@ export class CodeGenerator {
     private renameVariableRefsInAST(node: any, renameMap: Map<string, string>) {
         if (!node || typeof node !== 'object') return;
 
+        // FunctionDeclaration: rename the function's own name, then walk the
+        // parameters' defaults and the body with the parameter names removed
+        // from the map — a parameter shadows a same-named global, so body
+        // references must keep pointing at the parameter (which is renamed
+        // per function in generateFunctionDeclaration, if needed at all).
+        if (node.type === 'FunctionDeclaration') {
+            if (node.id?.type === 'Identifier' && renameMap.has(node.id.name)) {
+                node.id.name = renameMap.get(node.id.name)!;
+            }
+            if (node.id) node.id.returnType = this.renameTypeString(node.id.returnType, renameMap);
+            node.returnType = this.renameTypeString(node.returnType, renameMap);
+
+            let bodyMap = renameMap;
+            for (const p of node.params ?? []) {
+                const target = p.type === 'AssignmentPattern' ? p.left : p;
+                if (!target) continue;
+                target.varType = this.renameTypeString(target.varType, renameMap);
+                if (target.type === 'Identifier' && bodyMap.has(target.name)) {
+                    if (bodyMap === renameMap) bodyMap = new Map(renameMap);
+                    bodyMap.delete(target.name);
+                }
+            }
+            for (const p of node.params ?? []) {
+                if (p.type === 'AssignmentPattern' && p.right) this.renameVariableRefsInAST(p.right, bodyMap);
+            }
+            if (bodyMap.size > 0) this.renameVariableRefsInAST(node.body, bodyMap);
+            return;
+        }
+
+        // TypeDefinition: the type's own name plus field type annotations;
+        // field defaults are ordinary expressions.
+        if (node.type === 'TypeDefinition') {
+            if (typeof node.name === 'string' && renameMap.has(node.name)) {
+                node.name = renameMap.get(node.name)!;
+            }
+            for (const field of node.fields ?? []) {
+                field.type = this.renameTypeString(field.type, renameMap);
+                if (field.defaultValue) this.renameVariableRefsInAST(field.defaultValue, renameMap);
+            }
+            return;
+        }
+
+        // Explicit type annotations (`new n = new.new()`, `array<new> a = ...`)
+        // carried on declarators and identifiers.
+        if (node.type === 'VariableDeclarator') {
+            node.varType = this.renameTypeString(node.varType, renameMap);
+        }
+        if (node.type === 'Identifier') {
+            node.varType = this.renameTypeString(node.varType, renameMap);
+        }
+
         // CallExpression: handle direct-Identifier callees specially.
         if (node.type === 'CallExpression') {
             if (node.callee?.type === 'Identifier' && renameMap.has(node.callee.name)) {
                 // Two cases:
                 //   - JS_RESERVED_WORDS rename (e.g. user `method delete` → `delete_$N`):
                 //     the callee IS the user function — must be renamed.
-                //   - NAMESPACE_COLLISION_NAMES rename (e.g. user `var fill = ...` while
-                //     also calling the built-in `fill(...)`): the callee here refers to
-                //     the namespace, not the renamed user variable — leave it alone.
-                if (JS_RESERVED_WORDS.has(node.callee.name)) {
+                //   - NAMESPACE_COLLISION_NAMES rename of a user VARIABLE (e.g.
+                //     `var fill = ...` while also calling the built-in `fill(...)`):
+                //     the callee here refers to the namespace, not the renamed
+                //     variable — leave it alone.
+                //   - NAMESPACE_COLLISION_NAMES rename of a user FUNCTION
+                //     (`position(x) => ...` then `position(14)`): the callee IS the
+                //     user function — must be renamed.
+                if (JS_RESERVED_WORDS.has(node.callee.name) || this.userFunctionCollisions.has(node.callee.name)) {
                     node.callee.name = renameMap.get(node.callee.name)!;
                 }
                 // else: skip callee
+            } else if (node.callee?.type === 'Identifier' && this.userFunctionRenames.has(node.callee.name)) {
+                // A parameter of the enclosing function has the same name (`f(timeframe) =>
+                // timeframe(timeframe)`): a call still resolves to the renamed user function.
+                node.callee.name = this.userFunctionRenames.get(node.callee.name)!;
             } else {
                 this.renameVariableRefsInAST(node.callee, renameMap);
             }
@@ -210,8 +431,16 @@ export class CodeGenerator {
         // (e.g., size.tiny — size is a namespace, not a variable)
         // Also skip non-computed property identifiers (e.g., array.size)
         if (node.type === 'MemberExpression') {
-            if (!node.computed && node.object?.type === 'Identifier' && renameMap.has(node.object.name)) {
-                // size.tiny → namespace access, skip object, skip property
+            if (
+                !node.computed &&
+                node.object?.type === 'Identifier' &&
+                renameMap.has(node.object.name) &&
+                NAMESPACE_COLLISION_NAMES.has(node.object.name)
+            ) {
+                // size.tiny → namespace access, skip object, skip property.
+                // (A JS-reserved object — `new.new()`, `delete.x` — has no
+                // namespace to collide with: it IS the renamed user name and
+                // falls through to the generic rename below.)
                 return;
             }
             if (!node.computed && node.property?.type === 'Identifier' && renameMap.has(node.property.name)) {
@@ -258,12 +487,25 @@ export class CodeGenerator {
     private collectFunctionParams(node: any) {
         if (!node || typeof node !== 'object') return;
         if (node.type === 'FunctionDeclaration' && node.id?.name) {
-            const paramNames: string[] = [];
+            const params: ParamList = { names: [], defaults: [] };
             for (const p of node.params) {
-                if (p.type === 'Identifier') paramNames.push(p.name);
-                else if (p.type === 'AssignmentPattern' && p.left?.name) paramNames.push(p.left.name);
+                if (p.type === 'Identifier') {
+                    params.names.push(p.name);
+                    params.defaults.push(null);
+                } else if (p.type === 'AssignmentPattern' && p.left?.name) {
+                    params.names.push(p.left.name);
+                    // the na string is the empty string (see generateFunctionDeclaration)
+                    const naString = isStringType(p.left.varType) && isNaIdentifier(p.right);
+                    params.defaults.push(naString ? { type: 'Literal', value: '', raw: '""' } : p.right);
+                }
             }
-            this.functionParams.set(node.id.name, paramNames);
+            this.functionParams.set(node.id.name, params);
+            // `obj.m(…)` passes the receiver itself: the call's arguments start at the second parameter.
+            if (node.id.isMethod) {
+                const overloads = this.methodParams.get(node.id.name) ?? [];
+                overloads.push({ names: params.names.slice(1), defaults: params.defaults.slice(1) });
+                this.methodParams.set(node.id.name, overloads);
+            }
         }
         // Recurse into body
         if (Array.isArray(node.body)) {
@@ -364,9 +606,19 @@ export class CodeGenerator {
             case 'ReturnStatement':
                 return this.generateReturnStatement(node);
             case 'BlockStatement':
+                if (node._sequence) {
+                    // `a = 1, b = 2`: the statements belong to the enclosing block, so no braces
+                    // (they would hide the names from the next lines inside a switch-arm function).
+                    for (const stmt of node.body) this.generateStatement(stmt);
+                    return;
+                }
                 return this.generateBlockStatement(node);
             case 'TypeDefinition':
                 return this.generateTypeDefinition(node);
+            case 'ImportDeclaration':
+                // Linked away when the library source is available (see linker.ts); an
+                // unresolved import is reported by the caller, not emitted.
+                return;
             default:
                 throw new Error(`Unknown statement type: ${node.type}`);
         }
@@ -545,24 +797,43 @@ export class CodeGenerator {
             thisRenameMap.set('this', 'self');
         }
 
+        // Parameters named with a JS reserved word (`f(new) => new + 1`,
+        // `g(T delete) => delete.x`) — valid Pine, invalid JS. Unlike the
+        // namespace-shadowing renames above there is nothing to protect:
+        // `new.x` IS the parameter, so member objects are renamed as well
+        // (renameVariableRefsInAST semantics). The method receiver `this`
+        // is handled by the `self` rewrite instead.
+        const jsReservedParamMap = new Map<string, string>();
+        node.params.forEach((param: any, i: number) => {
+            const target = param.type === 'AssignmentPattern' ? param.left : param;
+            const paramName = target?.name;
+            if (!paramName || !JS_RESERVED_WORDS.has(paramName) || paramRenameMap.has(paramName)) return;
+            if (isMethod && i === 0 && paramName === 'this') return;
+            jsReservedParamMap.set(paramName, `${paramName}_$${this.paramRenameCounter++}`);
+        });
+
         // Apply renames to param nodes and function body.
-        if (paramRenameMap.size > 0 || thisRenameMap.size > 0) {
+        if (paramRenameMap.size > 0 || thisRenameMap.size > 0 || jsReservedParamMap.size > 0) {
             for (const param of node.params) {
                 const target = param.type === 'AssignmentPattern' ? param.left : param;
                 if (target?.type === 'Identifier') {
-                    const newName = paramRenameMap.get(target.name) ?? thisRenameMap.get(target.name);
+                    const newName =
+                        paramRenameMap.get(target.name) ?? thisRenameMap.get(target.name) ?? jsReservedParamMap.get(target.name);
                     if (newName) target.name = newName;
                 }
                 if (param.type === 'AssignmentPattern' && param.right) {
                     // Default value expressions get the same treatment as the body.
                     if (paramRenameMap.size > 0) this.renameParamRefsInBody(param.right, paramRenameMap);
                     if (thisRenameMap.size > 0) this.renameIdentifiersInAST(param.right, thisRenameMap);
+                    if (jsReservedParamMap.size > 0) this.renameVariableRefsInAST(param.right, jsReservedParamMap);
                 }
             }
             // Body: namespace-shadowing param renames first (context-aware),
-            // then the unconditional `this → self` rewrite.
+            // then the unconditional `this → self` rewrite, then JS-reserved
+            // parameter names.
             if (paramRenameMap.size > 0) this.renameParamRefsInBody(node.body, paramRenameMap);
             if (thisRenameMap.size > 0) this.renameIdentifiersInAST(node.body, thisRenameMap);
+            if (jsReservedParamMap.size > 0) this.renameVariableRefsInAST(node.body, jsReservedParamMap);
         }
 
         // Methods get a `$M_` prefix on their JS identifier so they can't
@@ -570,7 +841,16 @@ export class CodeGenerator {
         // not allow `$` in identifiers, so this prefix is collision-proof.
         // The call-site rewrite (ExpressionTransformer) and the marker reader
         // (AnalysisPass) both know about the prefix.
-        const jsFnName = isMethod ? `$M_${node.id.name}` : node.id.name;
+        // Pine allows several methods of one name on different receiver types
+        // (`method set(line ln, ...)` and `method set(box bx, ...)`). They would
+        // all hoist to the same JS function, so the second and later overloads get
+        // a `$<n>` suffix; AnalysisPass registers them all under the Pine name.
+        let jsFnName = node.id.name;
+        if (isMethod) {
+            const seen = (this.methodNameCounts.get(node.id.name) ?? 0) + 1;
+            this.methodNameCounts.set(node.id.name, seen);
+            jsFnName = seen === 1 ? `$M_${node.id.name}` : `$M_${node.id.name}$${seen}`;
+        }
 
         this.write('function ');
         this.write(jsFnName);
@@ -580,15 +860,23 @@ export class CodeGenerator {
         // receiver for methods. The receiver is passed explicitly by the
         // call-site rewrite, so it must appear in the param list.
         const params = node.params;
+        const stringVars = new Map<string, boolean>();
+        const declaredTypes = new Map<string, string | null>();
 
         for (let i = 0; i < params.length; i++) {
             const param = params[i];
             if (param.type === 'Identifier') {
                 this.write(param.name);
+                stringVars.set(param.name, isStringType(param.varType));
+                declaredTypes.set(param.name, param.varType ?? null);
             } else if (param.type === 'AssignmentPattern') {
+                const isString = isStringType(param.left.varType);
+                stringVars.set(param.left.name, isString);
+                declaredTypes.set(param.left.name, param.left.varType ?? null);
                 this.write(param.left.name);
                 this.write(' = ');
-                this.generateExpression(param.right);
+                if (isString && isNaIdentifier(param.right)) this.write('""');
+                else this.generateExpression(param.right);
             }
             if (i < params.length - 1) {
                 this.write(', ');
@@ -596,7 +884,14 @@ export class CodeGenerator {
         }
 
         this.write(') ');
-        this.generateBlockStatement(node.body, false);
+        this.stringVarScopes.push(stringVars);
+        this.declaredTypeScopes.push(declaredTypes);
+        try {
+            this.generateBlockStatement(node.body, false);
+        } finally {
+            this.stringVarScopes.pop();
+            this.declaredTypeScopes.pop();
+        }
         this.write('\n');
 
         // Emit method marker so the transpile phase can distinguish Pine `method`
@@ -657,6 +952,23 @@ export class CodeGenerator {
         for (let i = 0; i < node.declarations.length; i++) {
             const decl = node.declarations[i];
 
+            // Pine's `_` discard identifier may be re-declared freely; give each
+            // occurrence a unique JS name before any path below reads `decl.id`.
+            if (decl.id?.type === 'Identifier' && decl.id.name === '_') {
+                decl.id.name = this.freshDiscardName();
+            } else if (decl.id?.type === 'ArrayPattern') {
+                this.renameDiscardTargets(decl.id.elements);
+            }
+
+            // `varip` keeps the JS `var` storage but must survive re-executions of a bar
+            // (calc_on_order_fills, realtime updates). The marker precedes the declaration
+            // so the AnalysisPass can flag it; emitting it after would displace a
+            // declaration that ends a function body.
+            if (node.kind === 'varip' && decl.id?.type === 'Identifier') {
+                this.write(this.indentStr.repeat(this.indent));
+                this.write(`${JSON.stringify(`__pineVarip:${decl.id.name}`)};\n`);
+            }
+
             // Check if init is a complex if expression that needs statement-based generation
             if (decl.init && decl.init.type === 'ConditionalExpression' && decl.init.needsIIFE) {
                 // Generate: let varName;\n if (...) { varName = ... } else { varName = ... }
@@ -684,29 +996,26 @@ export class CodeGenerator {
             if (decl.id.type === 'Identifier') {
                 this.write(decl.id.name);
             } else if (decl.id.type === 'ArrayPattern') {
-                // Tuple destructuring — deduplicate discard placeholders like `_`
-                // Pine Script allows [a, _, _] but JS forbids duplicate names in destructuring
-                const seen = new Set<string>();
+                // Tuple destructuring (`_` targets already renamed above)
                 this.write('[');
-                for (let j = 0; j < decl.id.elements.length; j++) {
-                    let name = decl.id.elements[j].name;
-                    if (seen.has(name)) {
-                        const unique = `${name}${this.paramRenameCounter++}`;
-                        decl.id.elements[j].name = unique;
-                        name = unique;
-                    }
-                    seen.add(name);
-                    this.write(name);
-                    if (j < decl.id.elements.length - 1) {
-                        this.write(', ');
-                    }
-                }
+                this.write(decl.id.elements.map((el) => el.name).join(', '));
                 this.write(']');
+            }
+
+            const isString =
+                decl.id.type === 'Identifier' &&
+                (decl.id.varType ? isStringType(decl.id.varType) : decl.init?.type === 'Literal' && typeof decl.init.value === 'string');
+            if (decl.id.type === 'Identifier') {
+                this.stringVarScopes[this.stringVarScopes.length - 1].set(decl.id.name, isString);
+                this.declaredTypeScopes[this.declaredTypeScopes.length - 1].set(decl.id.name, decl.id.varType ?? null);
             }
 
             if (decl.init) {
                 this.write(' = ');
-                this.generateExpression(decl.init);
+                // TradingView runs a loop that initializes a `var` for one iteration only (v5 and v6).
+                if (kind === 'var' && (decl.init.type === 'ForStatement' || decl.init.type === 'WhileStatement')) decl.init._singleIteration = true;
+                if (isString && isNaIdentifier(decl.init)) this.write('""');
+                else this.generateExpression(decl.init);
             }
 
             this.write(';\n');
@@ -745,6 +1054,15 @@ export class CodeGenerator {
         if (node.expression.type === 'SwitchExpression' && node.expression.discriminant === null) {
             this.write(this.indentStr.repeat(this.indent));
             this.generateSwitchAsIfElse(node.expression);
+            this.write('\n');
+            return;
+        }
+        // A `break`/`continue` in an arm targets the enclosing loop, which neither the IIFE nor a JS
+        // `switch` (which would catch the `break`) preserves. Pine arms never fall through, so an
+        // if/else chain on the once-evaluated discriminant is equivalent.
+        if (node.expression.type === 'SwitchExpression' && node.expression.cases.some((c) => this.armHasLoopJump(c))) {
+            this.write(this.indentStr.repeat(this.indent));
+            this.generateSwitchStatementWithLoopJumps(node.expression);
             this.write('\n');
             return;
         }
@@ -1096,22 +1414,10 @@ export class CodeGenerator {
                 if (decl.id.type === 'Identifier') {
                     this.write(decl.id.name);
                 } else if (decl.id.type === 'ArrayPattern') {
-                    // Destructuring: [a, b] — deduplicate discard placeholders
-                    const seen = new Set<string>();
+                    // Destructuring: [a, b] — rename `_` discard placeholders
+                    this.renameDiscardTargets(decl.id.elements);
                     this.write('[');
-                    for (let i = 0; i < decl.id.elements.length; i++) {
-                        let name = decl.id.elements[i].name;
-                        if (seen.has(name)) {
-                            const unique = `${name}${this.paramRenameCounter++}`;
-                            decl.id.elements[i].name = unique;
-                            name = unique;
-                        }
-                        seen.add(name);
-                        this.write(name);
-                        if (i < decl.id.elements.length - 1) {
-                            this.write(', ');
-                        }
-                    }
+                    this.write(decl.id.elements.map((el) => el.name).join(', '));
                     this.write(']');
                 }
 
@@ -1129,13 +1435,17 @@ export class CodeGenerator {
         // Generate init
         if (node.init) {
             if (node.init.type === 'VariableDeclaration') {
-                // Generate variable declaration inline
-                const decl = node.init.declarations[0];
-                this.write(`${node.init.kind} ${decl.id.name}`);
-                if (decl.init) {
-                    this.write(' = ');
-                    this.generateExpression(decl.init);
-                }
+                // Generate variable declaration inline: the loop variable, then the
+                // direction flag range loops carry.
+                this.write(`${node.init.kind} `);
+                node.init.declarations.forEach((decl, index) => {
+                    if (index) this.write(', ');
+                    this.write(decl.id.name);
+                    if (decl.init) {
+                        this.write(' = ');
+                        this.generateExpression(decl.init);
+                    }
+                });
             } else {
                 this.generateExpression(node.init);
             }
@@ -1257,7 +1567,8 @@ export class CodeGenerator {
             // required so the int/float type inference can distinguish `2` from
             // `2.0` (`int / int` truncates in Pine, `int / float` does not).
             const s = String(node.value);
-            if (typeof node.raw === 'string' && node.raw.includes('.') && !/[.eE]/.test(s)) {
+            // An exponent (`10e6`) also makes a float literal.
+            if (typeof node.raw === 'string' && /[.eE]/.test(node.raw) && !/[.eE]/.test(s)) {
                 this.write(s + '.0');
             } else {
                 this.write(s);
@@ -1267,6 +1578,16 @@ export class CodeGenerator {
 
     // Generate BinaryExpression
     generateBinaryExpression(node) {
+        if (node.operator === 'and' || node.operator === 'or' || node.operator === '&&' || node.operator === '||') {
+            this.generateLogicalOperands(node);
+            return;
+        }
+        // TradingView folds a comparison of two na literals like IEEE NaN: `na != na` is true, `na == na`
+        // false (a series na compared with itself is na, so falsy, either way).
+        if ((node.operator === '!=' || node.operator === '==') && isNaIdentifier(node.left) && isNaIdentifier(node.right)) {
+            this.write(node.operator === '!=' ? 'true' : 'false');
+            return;
+        }
         const currentPrecedence = this.getPrecedence(node);
 
         // Left child
@@ -1290,17 +1611,13 @@ export class CodeGenerator {
         this.write(' ');
 
         // Right child
+        // JS binary operators are left-associative, so a same-precedence right operand keeps its
+        // parentheses: a == (b == c), a - (b - c), close * (1 / 2) (v5 int division first).
+        // TradingView itself evaluates an additive chain left to right (1 + (big - big) is 0 at 1e16),
+        // so the right operand of `+` stays flat.
         const rightPrecedence = this.getPrecedence(node.right);
-        let needsRightParens = rightPrecedence < currentPrecedence;
-
-        // Handle associativity for same precedence
-        if (rightPrecedence === currentPrecedence) {
-            // Subtraction, division, modulo are non-associative (left-associative)
-            // so we need parens for right operand
-            if (op === '-' || op === '/' || op === '%') {
-                needsRightParens = true;
-            }
-        }
+        const needsRightParens =
+            rightPrecedence < currentPrecedence || (rightPrecedence === currentPrecedence && !['+', '&&', '||'].includes(op));
 
         if (needsRightParens) {
             this.write('(');
@@ -1309,6 +1626,33 @@ export class CodeGenerator {
         } else {
             this.generateExpression(node.right);
         }
+    }
+
+    // `and` / `or` always give a bool on TradingView: an na operand counts as false, so
+    // `naBool and true` is false (not na) and `false or naBool` is false. JS && / || would return
+    // the NaN operand itself, so each operand is coerced; short-circuiting is unchanged.
+    generateLogicalOperands(node) {
+        const isBool = (child) =>
+            (child.type === 'Literal' && typeof child.value === 'boolean') ||
+            (child.type === 'UnaryExpression' && (child.operator === '!' || child.operator === 'not')) ||
+            ['and', 'or', '&&', '||'].includes(child.operator);
+        const operand = (child) => {
+            // Comparisons are coerced too: with an na operand they return na.
+            if (isBool(child)) {
+                // A nested and/or keeps its parentheses: a and (b or c).
+                const nested = ['and', 'or', '&&', '||'].includes(child.operator);
+                if (nested) this.write('(');
+                this.generateExpression(child);
+                if (nested) this.write(')');
+                return;
+            }
+            this.write('!!(');
+            this.generateExpression(child);
+            this.write(')');
+        };
+        operand(node.left);
+        this.write(node.operator === 'and' || node.operator === '&&' ? ' && ' : ' || ');
+        operand(node.right);
     }
 
     // Generate UnaryExpression
@@ -1344,7 +1688,27 @@ export class CodeGenerator {
 
         this.write(op);
         this.write(' ');
-        this.generateExpression(node.right);
+        if (op === '=' && node.left.type === 'Identifier' && isNaIdentifier(node.right) && this.isStringVariable(node.left.name)) {
+            this.write('""');
+        } else {
+            this.generateExpression(node.right);
+        }
+    }
+
+    private isStringVariable(name: string): boolean {
+        for (let i = this.stringVarScopes.length - 1; i >= 0; i--) {
+            const known = this.stringVarScopes[i].get(name);
+            if (known !== undefined) return known;
+        }
+        return false;
+    }
+
+    private isBoolVariable(name: string): boolean {
+        for (let i = this.declaredTypeScopes.length - 1; i >= 0; i--) {
+            const type = this.declaredTypeScopes[i].get(name);
+            if (type !== undefined) return typeof type === 'string' && /(^|\s)bool$/.test(type);
+        }
+        return false;
     }
 
     // Generate UpdateExpression
@@ -1358,8 +1722,51 @@ export class CodeGenerator {
         }
     }
 
+    /**
+     * Overloads (parameters after the receiver) of the user method `obj.name(...)`,
+     * or null. A name a built-in method also has, or a namespace receiver
+     * (`label.new(...)`), may be a built-in call taking its named arguments as
+     * an object, so those are left alone.
+     */
+    private userMethodParams(callee: any): ParamList[] | null {
+        if (callee?.type !== 'MemberExpression' || callee.computed || callee.property?.type !== 'Identifier') return null;
+        const name = callee.property.name;
+        if (BUILTIN_METHOD_NAMES.has(name)) return null;
+        if (callee.object?.type === 'Identifier' && CONFLICTING_NAMES.has(callee.object.name)) return null;
+        return this.methodParams.get(name) ?? null;
+    }
+
     // Generate CallExpression
     generateCallExpression(node) {
+        // TradingView folds these at compile time: in v5, `color(na)` is transparent black, not na
+        // (na(color(na)) is false; nz, fixnan and array searches keep it; in v6 it is na), while casting
+        // an na variable stays na; and a literal transparency is truncated (color.new(c, 33.7) reads
+        // back 33; a series 33.7 reads back 34).
+        if (
+            this.pineVersion !== null &&
+            this.pineVersion < 6 &&
+            node.callee?.type === 'Identifier' &&
+            node.callee.name === 'color' &&
+            node.arguments.length === 1 &&
+            isNaIdentifier(node.arguments[0])
+        ) {
+            this.write("'#00000000'");
+            return;
+        }
+        if (this.calleePath(node.callee) === 'color.new' && node.arguments[1]?.type === 'Literal' && typeof node.arguments[1].value === 'number') {
+            const t = Math.trunc(node.arguments[1].value);
+            node.arguments[1] = { ...node.arguments[1], value: t, raw: String(t) };
+        }
+        // nz's default replacement follows the argument's type: false for a bool (TV: nz(bool na) is false).
+        if (
+            node.callee?.type === 'Identifier' &&
+            node.callee.name === 'nz' &&
+            node.arguments.length === 1 &&
+            node.arguments[0].type === 'Identifier' &&
+            this.isBoolVariable(node.arguments[0].name)
+        ) {
+            node.arguments = [...node.arguments, { type: 'Literal', value: false, raw: 'false' }];
+        }
         const calleePrecedence = this.getPrecedence(node.callee);
         if (calleePrecedence < 19) {
             this.write('(');
@@ -1371,13 +1778,15 @@ export class CodeGenerator {
 
         this.write('(');
 
-        // Check if this is a call to a user-defined function with named arguments.
         // Named args are collected into an ObjectExpression as the last argument by the parser.
-        // For user-defined functions, we need to expand them into the correct positional slots.
+        // For user-defined functions, and for the built-ins listed in BUILTIN_PARAMS, they are
+        // expanded into the correct positional slots.
         const calleeName = node.callee?.type === 'Identifier' ? node.callee.name : null;
-        const paramList = calleeName ? this.functionParams.get(calleeName) : null;
         const lastArg = node.arguments.length > 0 ? node.arguments[node.arguments.length - 1] : null;
-        const hasNamedArgs = lastArg?.type === 'ObjectExpression' && paramList;
+        const isNamedCall = lastArg?.type === 'ObjectExpression';
+        const userParams = calleeName ? this.functionParams.get(calleeName) : null;
+        const paramList = isNamedCall ? userParams || this.namedParamsFor(node.callee, node.arguments.length - 1, lastArg) : null;
+        const hasNamedArgs = isNamedCall && paramList;
 
         if (hasNamedArgs) {
             // Positional args (everything except the last ObjectExpression)
@@ -1391,18 +1800,20 @@ export class CodeGenerator {
 
             // Build the full argument list matching the function's parameter order.
             // Start with positional args, then fill in named args at their correct
-            // parameter positions, using undefined for gaps.
+            // parameter positions. A gap before the last argument gets the parameter's
+            // default: an explicit `undefined` would reach the function wrapped as a
+            // series, bypassing the default.
             const fullArgs: any[] = [];
             let lastFilledIdx = -1;
-            for (let i = 0; i < paramList.length; i++) {
+            for (let i = 0; i < paramList.names.length; i++) {
                 if (i < positionalArgs.length) {
                     fullArgs.push(positionalArgs[i]);
                     lastFilledIdx = i;
-                } else if (namedArgMap.has(paramList[i])) {
-                    fullArgs.push(namedArgMap.get(paramList[i]));
+                } else if (namedArgMap.has(paramList.names[i])) {
+                    fullArgs.push(namedArgMap.get(paramList.names[i]));
                     lastFilledIdx = i;
                 } else {
-                    fullArgs.push(null); // gap — will emit undefined
+                    fullArgs.push(paramList.defaults[i]); // null: no default, emits undefined
                 }
             }
 
@@ -1439,6 +1850,50 @@ export class CodeGenerator {
         }
 
         this.write(')');
+    }
+
+    // Dotted name of a callee (`ta.sma`, `chart.point.new`, `nz`), or null for any other callee.
+    calleePath(callee) {
+        if (callee?.type === 'Identifier') return callee.name;
+        if (callee?.type === 'MemberExpression' && !callee.computed && callee.property?.type === 'Identifier') {
+            const object = this.calleePath(callee.object);
+            return object ? `${object}.${callee.property.name}` : null;
+        }
+        return null;
+    }
+
+    // Parameter list a named call to a built-in (BUILTIN_PARAMS) or to a user method (`obj.m(…)`)
+    // resolves to, or null when the callee is neither or no overload takes these names.
+    namedParamsFor(callee, positionalCount, namedArgs): ParamList | null {
+        const name = this.calleePath(callee);
+        const generic = name && /^(array|matrix)\.new(_\w+)?$/.test(name) ? BUILTIN_PARAMS[`${name.split('.')[0]}.new<type>`] : undefined;
+        const builtin = name ? BUILTIN_PARAMS[name] ?? generic : undefined;
+        // A skipped built-in parameter is passed as a bare undefined, so the runtime default applies.
+        if (builtin) {
+            const overloads = builtin.map((names) => ({ names, defaults: names.map(() => null) }));
+            return this.pickOverload(overloads, positionalCount, namedArgs);
+        }
+        const method = this.userMethodParams(callee);
+        return method ? this.pickOverload(method, positionalCount, namedArgs) : null;
+    }
+
+    // The overload a named call resolves to: every named argument must come after the positional
+    // ones, and the overload needing the fewest skipped parameters wins.
+    pickOverload(overloads: ParamList[], positionalCount, namedArgs): ParamList | null {
+        const keys = namedArgs.properties.map((p) => p.key?.name ?? p.key?.value);
+        let best = null;
+        let bestGaps = Infinity;
+        for (const overload of overloads) {
+            const params = overload.names;
+            if (positionalCount > params.length || !keys.every((k) => params.indexOf(k) >= positionalCount)) continue;
+            const last = Math.max(positionalCount - 1, ...keys.map((k) => params.indexOf(k)));
+            const gaps = last + 1 - positionalCount - keys.length;
+            if (gaps < bestGaps) {
+                best = overload;
+                bestGaps = gaps;
+            }
+        }
+        return best;
     }
 
     // Generate MemberExpression
@@ -1790,6 +2245,53 @@ export class CodeGenerator {
         }
     }
 
+    // An `if` that is the value of a block inside an IIFE (e.g. a switch arm): each branch returns its
+    // last expression. A branch that produces no value falls through to the caller's `return null`.
+    generateIfWithReturns(node) {
+        this.write(this.indentStr.repeat(this.indent));
+        this.write('if (');
+        this.generateExpression(node.test);
+        this.write(') ');
+        this.generateBlockWithReturn(node.consequent);
+        if (node.alternate) {
+            this.write(' else ');
+            if (node.alternate.type === 'IfStatement') {
+                this.write('{\n');
+                this.indent++;
+                this.generateIfWithReturns(node.alternate);
+                this.indent--;
+                this.write(this.indentStr.repeat(this.indent));
+                this.write('}');
+            } else {
+                this.generateBlockWithReturn(node.alternate);
+            }
+        }
+        this.write('\n');
+    }
+
+    generateBlockWithReturn(block) {
+        const body = block.type === 'BlockStatement' ? block.body : [block];
+        this.write('{\n');
+        this.indent++;
+        body.forEach((stmt, i) => {
+            const isLast = i === body.length - 1;
+            if (isLast && stmt.type === 'ExpressionStatement') {
+                this.write(this.indentStr.repeat(this.indent));
+                this.write('return ');
+                this.generateExpression(stmt.expression);
+                this.write(';\n');
+            } else if (isLast && stmt.type === 'IfStatement') {
+                this.generateIfWithReturns(stmt);
+            } else {
+                this.write(this.indentStr.repeat(this.indent));
+                this.generateStatement(stmt);
+            }
+        });
+        this.indent--;
+        this.write(this.indentStr.repeat(this.indent));
+        this.write('}');
+    }
+
     // Helper to generate nested if as expression return
     generateNestedIfAsExpression(node) {
         if (node.type === 'IfStatement') {
@@ -1887,9 +2389,9 @@ export class CodeGenerator {
             if (c.test) {
                 this.write('case ');
                 this.generateExpression(c.test);
-                this.write(':\n');
+                this.write(': {\n');
             } else {
-                this.write('default:\n');
+                this.write('default: {\n');
             }
 
             this.indent++;
@@ -1916,8 +2418,17 @@ export class CodeGenerator {
                         this.generateExpression(c.consequent);
                     }
                     this.write(';\n');
+                } else if (lastStmt.type === 'IfStatement') {
+                    // The arm's value is an `if` expression
+                    for (let i = 0; i < c.statements.length - 1; i++) {
+                        this.write(this.indentStr.repeat(this.indent));
+                        this.generateStatement(c.statements[i]);
+                    }
+                    this.generateIfWithReturns(lastStmt);
+                    this.write(this.indentStr.repeat(this.indent));
+                    this.write('return null;\n');
                 } else {
-                    // All statements are side-effect only (like IfStatement), generate all of them
+                    // All statements are side-effect only, generate all of them
                     for (let i = 0; i < c.statements.length; i++) {
                         this.write(this.indentStr.repeat(this.indent));
                         this.generateStatement(c.statements[i]);
@@ -1935,11 +2446,14 @@ export class CodeGenerator {
             }
 
             this.indent--;
+            this.write(this.indentStr.repeat(this.indent));
+            this.write('}\n');
         }
 
         this.indent--;
         this.write(this.indentStr.repeat(this.indent));
         this.write('}\n'); // end switch
+        this.writeNaForMissingDefault(node);
 
         this.indent--;
         this.write(this.indentStr.repeat(this.indent));
@@ -1991,6 +2505,14 @@ export class CodeGenerator {
                         this.generateExpression(c.consequent);
                     }
                     this.write(';\n');
+                } else if (lastStmt.type === 'IfStatement') {
+                    for (let j = 0; j < c.statements.length - 1; j++) {
+                        this.write(this.indentStr.repeat(this.indent));
+                        this.generateStatement(c.statements[j]);
+                    }
+                    this.generateIfWithReturns(lastStmt);
+                    this.write(this.indentStr.repeat(this.indent));
+                    this.write('return null;\n');
                 } else {
                     for (const stmt of c.statements) {
                         this.write(this.indentStr.repeat(this.indent));
@@ -2014,10 +2536,94 @@ export class CodeGenerator {
                 this.write('\n');
             }
         }
+        this.writeNaForMissingDefault(node);
 
         this.indent--;
         this.write(this.indentStr.repeat(this.indent));
         this.write('})()');
+    }
+
+    // A switch used as a value is na when no arm matches and there is no default arm
+    // (the na string, "", when every arm is a string literal).
+    writeNaForMissingDefault(node) {
+        if (node.cases.some((c) => !c.test)) return;
+        const armValue = (c: any) => {
+            const last = c.statements?.length ? c.statements[c.statements.length - 1] : null;
+            return last ? (last.type === 'ExpressionStatement' ? last.expression : null) : c.consequent;
+        };
+        const stringArms = node.cases.length > 0 && node.cases.every((c) => {
+            const v = armValue(c);
+            return v?.type === 'Literal' && typeof v.value === 'string';
+        });
+        this.write(this.indentStr.repeat(this.indent));
+        this.write(stringArms ? 'return "";\n' : 'return na;\n');
+    }
+
+    private isLoopJump(stmt: any): boolean {
+        return stmt?.type === 'ExpressionStatement' && stmt.expression?.type === 'Identifier' &&
+            (stmt.expression.name === 'break' || stmt.expression.name === 'continue');
+    }
+
+    /** True when an arm can reach a `break`/`continue` of the loop around the switch (not of a loop inside the arm). */
+    private armHasLoopJump(arm: any): boolean {
+        const visit = (stmt: any): boolean => {
+            if (!stmt || typeof stmt !== 'object') return false;
+            if (this.isLoopJump(stmt)) return true;
+            switch (stmt.type) {
+                case 'BlockStatement':
+                    return stmt.body.some(visit);
+                case 'IfStatement':
+                    return visit(stmt.consequent) || visit(stmt.alternate);
+                case 'ExpressionStatement':
+                    return stmt.expression?.type === 'SwitchExpression' && stmt.expression.cases.some((c: any) => this.armHasLoopJump(c));
+                default:
+                    return false;
+            }
+        };
+        return (arm.statements ?? []).some(visit);
+    }
+
+    private switchTempCounter = 0;
+
+    // Switch statement whose arms break/continue the enclosing loop: an if/else chain on the discriminant.
+    generateSwitchStatementWithLoopJumps(node) {
+        const temp = `__switch${this.switchTempCounter++}`;
+        this.write('{\n');
+        this.indent++;
+        this.write(this.indentStr.repeat(this.indent));
+        this.write(`const ${temp} = `);
+        this.generateExpression(node.discriminant);
+        this.write(';\n');
+        this.write(this.indentStr.repeat(this.indent));
+        for (let i = 0; i < node.cases.length; i++) {
+            const c = node.cases[i];
+            if (c.test) {
+                this.write(i === 0 ? 'if (' : ' else if (');
+                this.write(`${temp} == `);
+                this.generateExpression(c.test);
+                this.write(') {\n');
+            } else {
+                this.write(i === 0 ? '{\n' : ' else {\n');
+            }
+            this.indent++;
+            if (c.statements && c.statements.length > 0) {
+                for (const stmt of c.statements) {
+                    this.write(this.indentStr.repeat(this.indent));
+                    this.generateStatement(stmt);
+                }
+            } else {
+                this.write(this.indentStr.repeat(this.indent));
+                this.generateExpression(c.consequent);
+                this.write(';\n');
+            }
+            this.indent--;
+            this.write(this.indentStr.repeat(this.indent));
+            this.write('}');
+        }
+        this.write('\n');
+        this.indent--;
+        this.write(this.indentStr.repeat(this.indent));
+        this.write('}');
     }
 
     // Generate switch without discriminant as if/else if/else chain (for statement context)
@@ -2087,7 +2693,13 @@ export class CodeGenerator {
         if (body && body.body && body.body.length > 0) {
             const lastIdx = body.body.length - 1;
             const lastStmt = body.body[lastIdx];
-            if (lastStmt.type === 'ExpressionStatement') {
+            // A trailing nested loop gives its own value: for i … / for j … / i * 10 + j.
+            const value = lastStmt.type === 'ExpressionStatement'
+                ? lastStmt.expression
+                : lastStmt.type === 'ForStatement' || lastStmt.type === 'WhileStatement'
+                    ? lastStmt
+                    : null;
+            if (value && !this.isLoopJump(lastStmt)) {
                 // Replace last expression with __result = expression
                 body.body[lastIdx] = {
                     type: 'ExpressionStatement',
@@ -2095,11 +2707,12 @@ export class CodeGenerator {
                         type: 'AssignmentExpression',
                         operator: '=',
                         left: { type: 'Identifier', name: '__result' },
-                        right: lastStmt.expression,
+                        right: value,
                     },
                     _line: lastStmt._line,
                 };
             }
+            if (node._singleIteration) body.body.push({ type: 'ExpressionStatement', expression: { type: 'Identifier', name: 'break' } });
         }
 
         // Generate the loop statement
